@@ -383,6 +383,51 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(dropped, set())
         self.assertEqual(pr_gatekeeper.evaluate(checks, EMPTY_STATUSES, [])[:2], ("in_progress", None))
 
+    def test_review_notification_does_not_gate_merge(self):
+        for path in ("call-reusable-pr-gatekeeper.yml", "call-reusable-review-event.yml"):
+            for status, conclusion in (("queued", None), ("in_progress", None),
+                                       ("completed", "cancelled"), ("completed", "failure"),
+                                       ("completed", "timed_out")):
+                with self.subTest(path=path, status=status, conclusion=conclusion):
+                    signal = workflow(ident=2, workflow_id=20, path=f".github/workflows/{path}",
+                                      event="pull_request_review", check_suite_id=101,
+                                      status=status, conclusion=conclusion)
+                    runs = [workflow(check_suite_id=100), signal]
+                    # GitHub can expose skipped sibling jobs before it creates the signal job.
+                    checks = [{"id": 1, "name": "recover-persona", "check_suite": {"id": 101},
+                               "status": "completed", "conclusion": "skipped"}]
+                    if status != "queued":
+                        checks.append({"id": 2, "name": "review-event / signal", "check_suite": {"id": 101},
+                                       "app": {"id": pr_gatekeeper.GATE_APP_ID},
+                                       "status": status, "conclusion": conclusion})
+                    suites = [{"id": 101, "status": status, "latest_check_runs_count": len(checks)}]
+                    with patch.object(pr_gatekeeper, "_get", side_effect=inventory_responses([
+                            {"check_runs": checks}, EMPTY_STATUSES, {"check_suites": suites},
+                            {"workflow_runs": runs, "total_count": len(runs)}])):
+                        collected = pr_gatekeeper.collect("org/repo", "head", "token")
+                    verdict = pr_gatekeeper.evaluate(*collected)
+                    self.assertEqual(verdict[:2], ("completed", "success"), verdict[3])
+                    # A review signal or skipped sibling cannot establish CI registration.
+                    self.assertEqual(len(pr_gatekeeper.dedupe_check_runs(collected[0])), 1)
+
+    def test_review_notification_does_not_hide_other_checks(self):
+        signal = workflow(ident=2, workflow_id=20, path=".github/workflows/call-reusable-pr-gatekeeper.yml",
+                          event="pull_request_review", check_suite_id=101, conclusion="cancelled")
+        runs = [workflow(check_suite_id=100), signal]
+        for check_name, app_id in (("Playwright", pr_gatekeeper.GATE_APP_ID), ("review-event / signal", 999)):
+            with self.subTest(check_name=check_name, app_id=app_id):
+                checks = [{"id": 1, "name": "review-event / signal", "check_suite": {"id": 101},
+                           "app": {"id": pr_gatekeeper.GATE_APP_ID},
+                           "status": "completed", "conclusion": "cancelled"},
+                          {"id": 2, "name": check_name, "check_suite": {"id": 101}, "app": {"id": app_id},
+                           "status": "completed", "conclusion": "failure"}]
+                with patch.object(pr_gatekeeper, "_get", side_effect=inventory_responses([
+                        {"check_runs": checks}, EMPTY_STATUSES, {"check_suites": []},
+                        {"workflow_runs": runs, "total_count": len(runs)}])):
+                    verdict = pr_gatekeeper.evaluate(*pr_gatekeeper.collect("org/repo", "head", "token"))
+                self.assertEqual(verdict[:3], ("completed", "failure", "1 check failing"), verdict[3])
+                self.assertIn(f"{check_name} (failure)", verdict[3])
+
     def test_workflow_api_failure_posts_blocking_gate(self):
         with patch.dict(pr_gatekeeper.os.environ, {"PERSONA_REVIEW_REQUIRED": "false"}), \
              patch.object(pr_gatekeeper, "_get", side_effect=[

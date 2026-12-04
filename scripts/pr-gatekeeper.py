@@ -25,7 +25,8 @@ Four payloads are read, and each is load-bearing:
     would block every PR in the org forever.
   * `/actions/runs?head_sha={sha}` — workflows can be queued before any jobs
     exist. Their latest runs must finish too; zero-job external app suites
-    remain ignored. The gate and `ADVISORY_WORKFLOWS` callers are excluded.
+    remain ignored. The gate, advisory workflows and review notifications
+    are excluded.
 
 `conclusion` is None unless `status == "completed"`. `in_progress` is a check
 run *status*; supplying any conclusion forces `status: completed`, so
@@ -70,7 +71,7 @@ GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatc
 # (timeout, no hosted runner) pins it red with nothing to re-run it. Matched
 # by exact name and the Actions app, not by the gate's check suite, so an
 # unrelated job can never be skipped by sharing a suite with the gate.
-ADVISORY_CHECK_NAMES = frozenset({"recover-persona / request"})
+ADVISORY_CHECK_NAMES = frozenset({"recover-persona / request", "review-event / signal"})
 # The coalescing control signal's job check-run name (#4469). Its cancelled
 # conclusion is superseded by design, so it never blocks.
 COALESCING_SIGNAL_CHECK = workflows.COALESCING_SIGNAL_CHECK
@@ -244,7 +245,8 @@ WorkflowInventoryDrift = workflows.WorkflowInventoryDrift
 def collect_workflow_checks(repo: str, sha: str, token: str,
                             inventory: dict | None = None) -> tuple[list[dict], set[int]]:
     """Inventory workflow runs through this module's injected HTTP seams."""
-    return workflows.collect_workflow_checks(_get, _batch, repo, sha, token, inventory)
+    checks, superseded_suites, _ = workflows.collect_workflow_checks(_get, _batch, repo, sha, token, inventory)
+    return checks, superseded_suites
 
 
 def _collect_for_ref(repo: str, ref: str, token: str, *, workflow_sha: str | None = None,
