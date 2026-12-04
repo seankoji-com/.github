@@ -21,6 +21,10 @@ import urllib.parse
 # The gate's own caller workflow. Its run must never be inventoried or required.
 GATE_WORKFLOW_PATH = ".github/workflows/call-reusable-pr-gatekeeper.yml"
 EVALUATED_MARKER = "<!-- gatekeeper-evaluated -->"
+REVIEW_SIGNAL_WORKFLOW_PATHS = frozenset({
+    GATE_WORKFLOW_PATH,
+    ".github/workflows/call-reusable-review-event.yml",
+})
 # Notification-only callers, by path and the events that caller declares. The
 # greenkeeper signal checks no code and its steps stay green on any dispatch
 # failure, so its runs only go red when concurrency cancels them, a runner is
@@ -109,7 +113,7 @@ class WorkflowInventoryDrift(ValueError):
 
 
 def collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
-                            inventory: dict | None = None) -> tuple[list[dict], set[int]]:
+                            inventory: dict | None = None) -> tuple[list[dict], set[int], set[int]]:
     for attempt in range(3):
         try:
             return _collect_workflow_checks(get, batch_fn, repo, sha, token, inventory)
@@ -120,11 +124,12 @@ def collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
 
 
 def _collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
-                             inventory: dict | None = None) -> tuple[list[dict], set[int]]:
+                             inventory: dict | None = None) -> tuple[list[dict], set[int], set[int]]:
     """Include registered workflows before they create their first check run."""
     latest = {}
     known_suites = set()
     advisory_suites = set()
+    review_signal_suites = set()
     seen_runs = set()
     expected_count = None
     page = 1
@@ -150,10 +155,17 @@ def _collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
             path = run.get("path")
             if not isinstance(path, str) or not path or not run.get("workflow_id") or not run.get("id"):
                 raise ValueError("workflow run missing identity")
-            if (str(run["id"]) == os.environ.get("GITHUB_RUN_ID")
-                    or path.split("@", 1)[0] == GATE_WORKFLOW_PATH):
+            path = path.split("@", 1)[0]
+            if path in REVIEW_SIGNAL_WORKFLOW_PATHS and run.get("event") == "pull_request_review":
+                # The notification can keep the suite open before its job even
+                # exists. Ignore the suite's status but keep sibling job results.
+                if isinstance(run.get("check_suite_id"), int):
+                    review_signal_suites.add(run["check_suite_id"])
                 continue
-            if run.get("event") in ADVISORY_WORKFLOWS.get(path.split("@", 1)[0], ()):
+            if (str(run["id"]) == os.environ.get("GITHUB_RUN_ID")
+                    or path == GATE_WORKFLOW_PATH):
+                continue
+            if run.get("event") in ADVISORY_WORKFLOWS.get(path, ()):
                 # Drop its job check runs and suite too, not only the run.
                 if isinstance(run.get("check_suite_id"), int):
                     advisory_suites.add(run["check_suite_id"])
@@ -196,7 +208,7 @@ def _collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
 
     checks = [published_check(key, run) for key, (_, run) in latest.items()]
     # A suite any gated run still selects is never dropped.
-    return checks, (known_suites | advisory_suites) - selected_suites
+    return checks, (known_suites | advisory_suites) - selected_suites, review_signal_suites - selected_suites
 
 
 def _check_runs(get, batch_fn, repo, ref, token):
@@ -273,15 +285,23 @@ def collect_for_ref(get, batch_fn, repo: str, ref: str, token: str, *,
         if first_error is not None:
             raise first_error
         runs, statuses, suites = results
-    workflow_checks, superseded_suites = collect_workflow_checks(
+    workflow_checks, superseded_suites, review_signal_suites = collect_workflow_checks(
         get, batch_fn, repo, workflow_sha or ref, token, inventory)
     # A new workflow run on the same SHA can replace a canceled older suite.
     # Keep suites from distinct workflows, even when their job names match.
-    # Advisory notification suites are dropped the same way.
-    runs = [run for run in runs if (run.get("check_suite") or {}).get("id") not in superseded_suites]
-    suites = [suite for suite in suites if suite.get("id") not in superseded_suites]
-    runs.extend(workflow_checks)
-    return runs, statuses, suites
+    # Some advisory callers have only notification jobs. Review callers also
+    # have gate jobs, so keep their results and drop only skipped placeholders.
+    retained_runs = []
+    for run in runs:
+        suite_id = (run.get("check_suite") or {}).get("id")
+        if suite_id in superseded_suites:
+            continue
+        if suite_id in review_signal_suites and run.get("conclusion") == "skipped":
+            continue
+        retained_runs.append(run)
+    ignored_suites = superseded_suites | review_signal_suites
+    suites = [suite for suite in suites if suite.get("id") not in ignored_suites]
+    return retained_runs + workflow_checks, statuses, suites
 
 
 def pull_requests_disabled(get, repo: str, token: str) -> bool:
