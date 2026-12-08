@@ -66,11 +66,8 @@ def api_base() -> str:
 # any variation here is an unsatisfiable required context on 33 repos.
 GATE_CHECK_NAME = "gatekeeper / all-checks-passed"
 GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatch state
-# Display name of the reusable's evaluator job. Its own Actions check run is
-# `<caller job> / evaluate-gate`, deliberately NOT GATE_CHECK_NAME: a job run
-# concludes `success` whenever the job exits 0, and when a CI re-run hides the
-# posted verdict it would be the only required context left. It is still the
-# gate itself, so it never waits on its own run or suite.
+# The evaluator job's own check run is `<caller job> / evaluate-gate`, never
+# GATE_CHECK_NAME (see reusable-pr-gatekeeper.yml). It still never gates itself.
 GATE_JOB_NAME = "evaluate-gate"
 # Advisory jobs inside the gate's own workflow. Their result never gates a
 # merge; left in, a slow run holds the gate pending and a job-level failure
