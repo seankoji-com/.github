@@ -948,6 +948,55 @@ class WorkflowSyntaxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class GateJobCheckNameTests(unittest.TestCase):
+    """Only the evaluator's posted verdict may carry the required context.
+
+    A job's own Actions check run is named `<caller job> / <called job name>`
+    and concludes `success` whenever the job exits 0. GitHub files each posted
+    verdict under the current attempt of an Actions check suite on the head,
+    usually the CI run's. "Re-run failed jobs" opens a new attempt and hides
+    those verdicts. On typing.football PR #103 (2026-12-08) that left the seed
+    job's own green `gatekeeper / all-checks-passed` (check run 147317416586)
+    as the only required context while Playwright was still queued, so the
+    gate read as passed (08:43:59Z-08:51:49Z and from 09:32:07Z).
+    """
+
+    REUSABLE_PATH = ".github/workflows/reusable-pr-gatekeeper.yml"
+    # Synced callers in other repositories keep this job ID (README).
+    SYNCED_CALLER_JOB_IDS = ("gatekeeper",)
+
+    def caller_job_names(self):
+        names = set(self.SYNCED_CALLER_JOB_IDS)
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                if str(job.get("uses", "")).split("@", 1)[0].endswith(self.REUSABLE_PATH):
+                    names.add(job.get("name", job_id))
+        return names
+
+    def test_reusable_job_check_runs_never_carry_the_required_context(self):
+        jobs = yaml.safe_load(REUSABLE_GATEKEEPER.read_text())["jobs"]
+        callers = self.caller_job_names()
+        self.assertIn("gatekeeper", callers)
+        for caller in callers:
+            for job_id, job in jobs.items():
+                check_name = f"{caller} / {job.get('name', job_id)}"
+                with self.subTest(check_name=check_name):
+                    self.assertNotEqual(check_name, pr_gatekeeper.GATE_CHECK_NAME)
+
+    def test_evaluator_recognises_its_own_job_check_run(self):
+        job = yaml.safe_load(REUSABLE_GATEKEEPER.read_text())["jobs"]["all-checks-passed"]
+        self.assertEqual(job.get("name"), pr_gatekeeper.GATE_JOB_NAME)
+        # The evaluator excludes only this exact name, so every caller must
+        # produce it; any other caller job name would hold the gate on itself.
+        for caller in self.caller_job_names():
+            with self.subTest(caller=caller):
+                self.assertEqual(f"{caller} / {job['name']}", pr_gatekeeper.GATE_JOB_CHECK_NAME)
+        own_run = {"id": 1, "name": pr_gatekeeper.GATE_JOB_CHECK_NAME, "app": {"id": pr_gatekeeper.GATE_APP_ID},
+                   "status": "in_progress", "conclusion": None}
+        self.assertTrue(pr_gatekeeper.is_gate_run(own_run))
+        self.assertEqual(pr_gatekeeper.dedupe_check_runs([own_run]), [])
+
+
 class CoalescedRefreshTests(unittest.TestCase):
     def test_required_workflow_input_is_optional_and_passed_only_as_environment_data(self):
         config = yaml.safe_load((WORKFLOWS / "reusable-pr-gatekeeper.yml").read_text())

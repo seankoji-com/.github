@@ -66,6 +66,10 @@ def api_base() -> str:
 # any variation here is an unsatisfiable required context on 33 repos.
 GATE_CHECK_NAME = "gatekeeper / all-checks-passed"
 GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatch state
+# The evaluator job's own check run is `gatekeeper / evaluate-gate`, never
+# GATE_CHECK_NAME (see reusable-pr-gatekeeper.yml). It still never gates itself.
+GATE_JOB_NAME = "evaluate-gate"
+GATE_JOB_CHECK_NAME = GATE_CHECK_NAME.split(" / ")[0] + " / " + GATE_JOB_NAME
 # Advisory jobs inside the gate's own workflow. Their result never gates a
 # merge; left in, a slow run holds the gate pending and a job-level failure
 # (timeout, no hosted runner) pins it red with nothing to re-run it. Matched
@@ -94,9 +98,17 @@ PASSING_STATUS_STATES = frozenset({"success"})
 PENDING_STATUS_STATES = frozenset({"pending"})
 
 
+def is_gate_run(run: dict) -> bool:
+    """The gate's posted verdicts and its evaluator job's own Actions check run, by exact name."""
+    name = run.get("name")
+    return name == GATE_CHECK_NAME or (
+        name == GATE_JOB_CHECK_NAME and (run.get("app") or {}).get("id") == GATE_APP_ID)
+
+
 def dedupe_check_runs(check_runs: list[dict]) -> list[dict]:
     """Drop the gate's own and advisory runs, then keep one run per (app.id, name)."""
-    return workflows.dedupe_check_runs(check_runs, GATE_CHECK_NAME, GATE_APP_ID, ADVISORY_CHECK_NAMES)
+    return workflows.dedupe_check_runs([run for run in check_runs if not is_gate_run(run)],
+                                       GATE_CHECK_NAME, GATE_APP_ID, ADVISORY_CHECK_NAMES)
 
 
 def evaluate(
@@ -113,7 +125,7 @@ def evaluate(
     gate_suite_ids = {
         suite.get("id")
         for run in check_runs
-        if run.get("name") == GATE_CHECK_NAME
+        if is_gate_run(run)
         for suite in [run.get("check_suite")]
         if isinstance(suite, dict) and suite.get("id") is not None
     }
