@@ -66,6 +66,12 @@ def api_base() -> str:
 # any variation here is an unsatisfiable required context on 33 repos.
 GATE_CHECK_NAME = "gatekeeper / all-checks-passed"
 GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatch state
+# Display name of the reusable's evaluator job. Its own Actions check run is
+# `<caller job> / evaluate-gate`, deliberately NOT GATE_CHECK_NAME: a job run
+# concludes `success` whenever the job exits 0, and when a CI re-run hides the
+# posted verdict it would be the only required context left. It is still the
+# gate itself, so it never waits on its own run or suite.
+GATE_JOB_NAME = "evaluate-gate"
 # Advisory jobs inside the gate's own workflow. Their result never gates a
 # merge; left in, a slow run holds the gate pending and a job-level failure
 # (timeout, no hosted runner) pins it red with nothing to re-run it. Matched
@@ -94,9 +100,19 @@ PASSING_STATUS_STATES = frozenset({"success"})
 PENDING_STATUS_STATES = frozenset({"pending"})
 
 
+def is_gate_run(run: dict) -> bool:
+    """The gate's posted verdicts and its evaluator job's own check run."""
+    name = run.get("name") or ""
+    if name == GATE_CHECK_NAME:
+        return True
+    return ((run.get("app") or {}).get("id") == GATE_APP_ID
+            and (name == GATE_JOB_NAME or name.endswith(" / " + GATE_JOB_NAME)))
+
+
 def dedupe_check_runs(check_runs: list[dict]) -> list[dict]:
     """Drop the gate's own and advisory runs, then keep one run per (app.id, name)."""
-    return workflows.dedupe_check_runs(check_runs, GATE_CHECK_NAME, GATE_APP_ID, ADVISORY_CHECK_NAMES)
+    return workflows.dedupe_check_runs([run for run in check_runs if not is_gate_run(run)],
+                                       GATE_CHECK_NAME, GATE_APP_ID, ADVISORY_CHECK_NAMES)
 
 
 def evaluate(
@@ -113,7 +129,7 @@ def evaluate(
     gate_suite_ids = {
         suite.get("id")
         for run in check_runs
-        if run.get("name") == GATE_CHECK_NAME
+        if is_gate_run(run)
         for suite in [run.get("check_suite")]
         if isinstance(suite, dict) and suite.get("id") is not None
     }

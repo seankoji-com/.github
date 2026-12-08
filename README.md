@@ -288,6 +288,14 @@ per-head admission. A repo-wide admission group can replace one PR's pending
 refresh with another PR's, and nothing would then re-evaluate the first PR. In
 `event` mode the job fails before evaluation without a 40-hex `head_sha`.
 
+Only the evaluator's posted check run carries `gatekeeper / all-checks-passed`.
+The reusable's job is named `evaluate-gate`, so its own job check run is
+`gatekeeper / evaluate-gate`. A job check run turns green whenever the job
+exits 0, whatever the verdict. GitHub files posted verdicts under the current
+attempt of an Actions check suite on the head, and "Re-run failed jobs" on that
+workflow hides them. Until the next evaluation the required context is then
+missing, which blocks merging, rather than showing the job's green run.
+
 The gate also waits for the latest Actions runs on the evaluated commit,
 including queued workflows that have not created job checks yet. It cannot
 detect a test workflow that was never triggered; keep required test callers

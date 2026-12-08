@@ -63,6 +63,17 @@ on:
 
 jobs:
   all-checks-passed:
+    # The job's own check run must never carry the required context name.
+    # Without this name it is `<caller job> / all-checks-passed`, which matches
+    # the org ruleset and concludes `success` whenever this job exits 0, not
+    # when the gate passes. GitHub files every verdict this job posts under the
+    # current attempt of an Actions check suite on the head, often the CI run's.
+    # "Re-run failed jobs" opens a new attempt that hides those verdicts, so
+    # this job's green run was left as the only required context and the gate
+    # read as passed while the re-run was still queued. With a distinct name a
+    # hidden verdict leaves the context missing, which blocks merging.
+    # pr-gatekeeper.py GATE_JOB_NAME must match.
+    name: evaluate-gate
     runs-on: ${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
     timeout-minutes: 10
     steps:

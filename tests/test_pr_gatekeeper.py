@@ -239,6 +239,29 @@ class TestSelfExclusion(unittest.TestCase):
         )
         self.assertEqual((status, conclusion), ("completed", "success"))
 
+    def test_gate_excludes_its_own_evaluator_job_run_and_suite(self):
+        """The evaluator job's own check run no longer carries GATE_CHECK_NAME.
+        A same-repo review event runs the job on the PR head, so its running
+        job and suite must still never hold the gate open on itself."""
+        for caller_job in ("gatekeeper", "pr-gate"):
+            with self.subTest(caller_job=caller_job):
+                job = run(f"{caller_job} / evaluate-gate",
+                          status="in_progress", conclusion=None, run_id=2)
+                job["check_suite"] = {"id": 901}
+                status, conclusion, _, _ = evaluate(
+                    [run("real check"), job],
+                    EMPTY_STATUSES,
+                    [suite(2, status="in_progress", suite_id=901)],
+                )
+                self.assertEqual((status, conclusion), ("completed", "success"))
+
+    def test_evaluator_job_name_from_another_app_still_gates(self):
+        """Only the Actions app's run of that job name is the gate itself."""
+        impostor = run("gatekeeper / evaluate-gate",
+                       conclusion="failure", app_id=99, run_id=2)
+        status, conclusion, _, _ = evaluate([run("real check"), impostor], EMPTY_STATUSES, [])
+        self.assertEqual((status, conclusion), ("completed", "failure"))
+
     def test_advisory_recovery_job_never_gates(self):
         for recovery in (
             run("recover-persona / request", conclusion="failure", run_id=4),
