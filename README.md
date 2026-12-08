@@ -290,7 +290,9 @@ refresh with another PR's, and nothing would then re-evaluate the first PR. In
 
 Only the evaluator's posted check run carries `gatekeeper / all-checks-passed`.
 The reusable's job is named `evaluate-gate`, so its own job check run is
-`gatekeeper / evaluate-gate`. A job check run turns green whenever the job
+`gatekeeper / evaluate-gate`. The evaluator ignores that exact Actions check run
+and no other, so another job whose name ends in `/ evaluate-gate` still gates.
+A job check run turns green whenever the job
 exits 0, whatever the verdict. GitHub files posted verdicts under the current
 attempt of an Actions check suite on the head, and "Re-run failed jobs" on that
 workflow hides them. Until the next evaluation the required context is then

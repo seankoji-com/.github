@@ -986,7 +986,12 @@ class GateJobCheckNameTests(unittest.TestCase):
     def test_evaluator_recognises_its_own_job_check_run(self):
         job = yaml.safe_load(REUSABLE_GATEKEEPER.read_text())["jobs"]["all-checks-passed"]
         self.assertEqual(job.get("name"), pr_gatekeeper.GATE_JOB_NAME)
-        own_run = {"id": 1, "name": f"gatekeeper / {job['name']}", "app": {"id": pr_gatekeeper.GATE_APP_ID},
+        # The evaluator excludes only this exact name, so every caller must
+        # produce it; any other caller job name would hold the gate on itself.
+        for caller in self.caller_job_names():
+            with self.subTest(caller=caller):
+                self.assertEqual(f"{caller} / {job['name']}", pr_gatekeeper.GATE_JOB_CHECK_NAME)
+        own_run = {"id": 1, "name": pr_gatekeeper.GATE_JOB_CHECK_NAME, "app": {"id": pr_gatekeeper.GATE_APP_ID},
                    "status": "in_progress", "conclusion": None}
         self.assertTrue(pr_gatekeeper.is_gate_run(own_run))
         self.assertEqual(pr_gatekeeper.dedupe_check_runs([own_run]), [])

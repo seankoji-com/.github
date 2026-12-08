@@ -72,7 +72,9 @@ jobs:
     # this job's green run was left as the only required context and the gate
     # read as passed while the re-run was still queued. With a distinct name a
     # hidden verdict leaves the context missing, which blocks merging.
-    # pr-gatekeeper.py GATE_JOB_NAME must match.
+    # pr-gatekeeper.py GATE_JOB_NAME must match. The evaluator skips only the
+    # exact `gatekeeper / evaluate-gate` run, so callers keep the job ID
+    # `gatekeeper`; any other ID would make the gate wait on itself.
     name: evaluate-gate
     runs-on: ${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
     timeout-minutes: 10
