@@ -367,6 +367,18 @@ class TestRecovery(unittest.TestCase):
                 self.assertEqual(body["head_sha"], "abc")
                 self.assertEqual(body["conclusion"], "failure")
 
+    def test_preparation_failure_blocks_even_when_the_exception_has_no_message(self):
+        for error in ("", "private upstream detail"):
+            with self.subTest(error=error), patch.object(pr_gatekeeper, "collect") as collect, \
+                 patch.object(pr_gatekeeper, "previous_publication_refs", return_value=set()), \
+                 patch.object(pr_gatekeeper, "_post") as post:
+                self.assertEqual(pr_gatekeeper.report("demo/repo", "abc", "fake", error=error), 2)
+                collect.assert_not_called()
+                body = post.call_args.args[2]
+                self.assertEqual(body["conclusion"], "failure")
+                self.assertEqual(body["output"]["title"], "Gate preparation failed")
+                self.assertNotIn("private upstream detail", str(body))
+
     def test_malformed_check_payload_is_not_green(self):
         for payload in ([], {}, {"check_runs": ["invalid"]}):
             with patch.object(pr_gatekeeper, "_get", return_value=payload):
@@ -407,8 +419,9 @@ class TestRecovery(unittest.TestCase):
                 return []
             raise missing
         with patch.object(pr_gatekeeper, "_get", side_effect=response):
-            with self.assertRaises(urllib.error.HTTPError):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
                 pr_gatekeeper.collect("demo/repo", "abc", "fake")
+        self.assertIs(raised.exception, missing)
 
     def test_scheduled_reconcile_recovers_late_external_check(self):
         with patch.dict(pr_gatekeeper.os.environ, {"GITHUB_TOKEN": "fake"}), patch.object(pr_gatekeeper, "_get", return_value=[{"head": {"sha": "abc"}}]), patch.object(pr_gatekeeper, "collect", side_effect=[([run("external", status="in_progress", conclusion=None)], EMPTY_STATUSES, []), ([run("external")], EMPTY_STATUSES, [])]), patch.object(pr_gatekeeper, "_post") as post:

@@ -262,10 +262,9 @@ def collect(repo: str, sha: str, token: str, *, inventory: dict | None = None) -
     except urllib.error.HTTPError as exc:
         if exc.code not in (404, 422):
             raise
-        missing_ref_error = exc
-    ref = _open_pr_ref(repo, sha, token)
-    if ref is None:
-        raise missing_ref_error
+        ref = _open_pr_ref(repo, sha, token)
+        if ref is None:
+            raise
     return _collect_for_ref(repo, ref, token, workflow_sha=sha, inventory=inventory)
 
 
@@ -575,7 +574,7 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
     result = 0
     awaiting_ci = False
     try:
-        if error:
+        if error is not None:
             raise ValueError(error)
         try:
             entries = parse_required_workflows(required_workflows)
@@ -666,7 +665,7 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
             print("::error::could not recover all previous gate destinations; retry required", file=sys.stderr)
         # The job lives on main, so put read/shape failures on the PR too.
         status, conclusion = "completed", "failure"
-        title = "Could not read check state"
+        title = "Gate preparation failed" if error is not None else "Could not read check state"
         summary = f"Gate evaluation failed: {type(exc).__name__}. See the gatekeeper job log and retry."
         path = getattr(exc, "request_path", "unknown endpoint")
         print(f"::error::{title} at {path}: {exc}", file=sys.stderr)
