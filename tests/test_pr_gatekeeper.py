@@ -1171,6 +1171,22 @@ class TestPersonaReview(unittest.TestCase):
 
 
 
+    def test_title_explains_why_grumpy_blocks(self):
+        sha = "a" * 40
+        pr = {"number": 42, "head": {"sha": sha}}
+        for reviews, signal, reason in (
+                ([], "failed", "Grumpy review unavailable"),
+                ([self.review("CHANGES_REQUESTED", sha=sha)], "failed", "Grumpy requested changes")):
+            with self.subTest(reason=reason), \
+                 patch.dict(pr_gatekeeper.os.environ, {"PERSONA_REVIEW_REQUIRED": "true"}), \
+                 patch.object(pr_gatekeeper, "collect", return_value=([], EMPTY_STATUSES, [])), \
+                 patch.object(pr_gatekeeper, "_get", side_effect=[[pr], reviews]), \
+                 patch.object(pr_gatekeeper, "_post") as post:
+                pr_gatekeeper.report("org/repo", sha, "token", persona_state=signal, persona_pr=42)
+                body = post.call_args.args[2]
+                self.assertEqual(body["conclusion"], "failure")
+                self.assertIn(reason + " on PR #42", body["output"]["title"])
+
     def test_dispatch_wait_running_and_recovered_verdict(self):
         sha = "a" * 40
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1193,6 +1209,8 @@ class TestPersonaReview(unittest.TestCase):
                 body = post.call_args.args[2]
                 self.assertEqual(body["status"], expected_status)
                 self.assertIn(expected_title, body["output"]["title"])
+                if expected_status == "in_progress":
+                    self.assertIn("Grumpy Engineer", body["output"]["title"])
                 prior = [dict(body, id=100, app={"id": pr_gatekeeper.GATE_APP_ID})]
 
     def test_overdue_and_failed_dispatch_are_visible(self):

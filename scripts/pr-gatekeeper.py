@@ -421,7 +421,7 @@ def persona_progress(checks: list[dict], prior_runs: list[dict],
         age = max(0, (now - since).total_seconds() / 60)
         if state == "failed":
             check["status"], check["conclusion"] = "completed", "failure"
-            message = f"PR #{check['number']}: review dispatch or job failed; recovery will retry"
+            message = f"PR #{check['number']}: review dispatch or job failed. Check recovery status on the PR"
         elif state == "running":
             message = f"PR #{check['number']}: review running"
             if age >= REVIEW_ALERT_MINUTES:
@@ -655,10 +655,20 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
             if progress:
                 summary += "\n\n" + "\n".join(progress)
                 summary += "\n" + "\n".join(c["dispatch_marker"] for c in persona_checks if c.get("dispatch_marker"))
-                if status == "in_progress" and len(progress) == 1:
-                    title = progress[0]
+                if status == "in_progress":
+                    title = ("Grumpy Engineer · " + progress[0] if len(progress) == 1
+                             else f"Waiting for Grumpy Engineer on {len(progress)} PRs")
                 if any("alert:" in item for item in progress):
                     print("::warning::" + "; ".join(item for item in progress if "alert:" in item))
+            if conclusion == "failure":
+                # A failed dispatch and an actual request for changes need different actions.
+                # Keep the aggregate count and the full CI diagnosis in the report.
+                for check in persona_checks:
+                    if check["conclusion"] == "failure":
+                        reason = ("Grumpy review unavailable" if check.get("dispatch_marker")
+                                  else "Grumpy requested changes")
+                        title = f"{reason} on PR #{check['number']} · {title}"
+                        break
     except (urllib.error.URLError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         # Recover independently of the failed PR-list/review-run request.
         # Every published verdict records its destinations for this purpose.
