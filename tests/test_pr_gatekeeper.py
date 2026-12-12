@@ -1242,6 +1242,7 @@ class TestPersonaReview(unittest.TestCase):
         progress = pr_gatekeeper.persona_progress([failed_check], [], "failed", 42, "a" * 40)
         self.assertIn("review dispatch or job failed", progress[0])
         self.assertEqual((failed_check["status"], failed_check["conclusion"]), ("completed", "failure"))
+        self.assertEqual(evaluate([failed_check], EMPTY_STATUSES, [])[:2], ("completed", "failure"))
         self.assertEqual(failed_check["marker"], pr_gatekeeper.persona_marker(42, ("in_progress", None)))
 
     def test_running_signal_survives_gate_refresh_only_for_its_head(self):
@@ -1401,6 +1402,8 @@ class TestReviewEventResolution(unittest.TestCase):
              patch.object(pr_gatekeeper, "_post") as post:
             self.assertEqual(pr_gatekeeper.report("org/repo", head, "token"), 2)
             incomplete = post.call_args.args[2]
+        self.assertEqual((incomplete["status"], incomplete["conclusion"]), ("completed", "failure"))
+        self.assertEqual(incomplete["output"]["title"], "Could not read check state")
         self.assertNotIn("<!-- gatekeeper-refs-complete -->", incomplete["output"]["summary"])
         incomplete.update(id=2, app={"id": pr_gatekeeper.GATE_APP_ID})
         page_one = [incomplete] + [{"id": n, "name": "other"} for n in range(99)]

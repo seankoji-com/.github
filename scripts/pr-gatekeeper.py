@@ -96,7 +96,9 @@ def evaluate(
 ) -> tuple[str, str | None, str, str]:
     """Return (status, conclusion, title, summary) for the gate check run.
 
-    Pure. `conclusion` is None whenever `status != "completed"`.
+    This function reads checks without changing them. Callers must apply
+    persona_progress first so a failed dispatch counts as a failed check.
+    `conclusion` is None whenever `status != "completed"`.
     """
     failing: list[str] = []
     pending: list[str] = []
@@ -359,7 +361,12 @@ def _parse_stamp(stamp: str) -> datetime | None:
 def persona_progress(checks: list[dict], prior_runs: list[dict],
                      signal_state: str = "", signal_pr: int = 0,
                      signal_sha: str = "") -> list[str]:
-    """Describe exact-head dispatch state carried by previous gate summaries."""
+    """Update pending review checks in place and return progress messages.
+
+    Add the dispatch marker and turn a failed dispatch into a completed
+    failure before evaluate() runs. Preserve the original verdict marker
+    so a later review can replace the dispatch failure.
+    """
     prior = {}
     for run in prior_runs:
         if run.get("name") != GATE_CHECK_NAME or (run.get("app") or {}).get("id") != GATE_APP_ID:
