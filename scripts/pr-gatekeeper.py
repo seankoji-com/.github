@@ -1,41 +1,19 @@
 #!/usr/bin/env python3
-"""Aggregator gate: one check run that blocks on ANY red check.
+"""Publish the required `gatekeeper / all-checks-passed` check.
 
-Each repo once listed its own required checks, a hand-maintained subset of what
-actually runs. That design lets an unlisted failing check be ignored. This
-posts the single check run, `gatekeeper / all-checks-passed`, that the org
-`PR gatekeeper` ruleset requires everywhere.
+The pure evaluate() function combines four GitHub inputs. Callers add
+required workflow and current-head review checks before evaluation.
 
-The decision lives in `evaluate()`, which is pure: it takes the three API
-payloads and returns the check-run fields to post. All I/O is in `main()`, so
-the tests need no network.
+* Keep the latest check per (app ID, name) so retries replace stale failures.
+* Ignore an empty commit status response even if GitHub calls it pending.
+* Wait for active suites with runs. External apps can queue empty suites forever.
+* Count queued workflows even before their first job appears. Exclude this
+  gate, advisory workflows and review notifications.
 
-Four payloads are read, and each is load-bearing:
+Omit the conclusion until completion. GitHub rejects in_progress as a conclusion.
 
-  * `/commits/{sha}/check-runs?filter=latest` — the checks themselves. Also
-    de-duplicated here by `(app.id, name)`: without that, "Re-run failed jobs"
-    leaves the stale `failure` sitting beside the new `success` and the gate is
-    pinned red forever.
-  * `/commits/{sha}/status` — commit statuses (Vercel, Codecov and friends, if
-    they ever appear). GitHub reports `state: "pending"` on an EMPTY response,
-    so `total_count == 0` means "nothing", never "pending".
-  * `/commits/{sha}/check-suites` — quiescence only, and only for suites with
-    `latest_check_runs_count > 0`. Some app suites (`vercel`, `claude`) sit at
-    `queued` with zero runs permanently; requiring every suite to be completed
-    would block every PR in the org forever.
-  * `/actions/runs?head_sha={sha}` — workflows can be queued before any jobs
-    exist. Their latest runs must finish too; zero-job external app suites
-    remain ignored. The gate, advisory workflows and review notifications
-    are excluded.
-
-`conclusion` is None unless `status == "completed"`. `in_progress` is a check
-run *status*; supplying any conclusion forces `status: completed`, so
-`conclusion: "in_progress"` is a 422 on every still-running PR.
-
-Usage:
-    pr-gatekeeper.py --repo owner/name --sha <head sha> [--dry-run]
-
-Reads the token from $GITHUB_TOKEN.
+Run pr-gatekeeper.py --repo owner/name --sha <head sha> [--dry-run]
+with GITHUB_TOKEN set.
 """
 
 from __future__ import annotations
