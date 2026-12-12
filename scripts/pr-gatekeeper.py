@@ -1,41 +1,19 @@
 #!/usr/bin/env python3
-"""Aggregator gate: one check run that blocks on ANY red check.
+"""Publish the required `gatekeeper / all-checks-passed` check.
 
-Each repo once listed its own required checks, a hand-maintained subset of what
-actually runs. That design lets an unlisted failing check be ignored. This
-posts the single check run, `gatekeeper / all-checks-passed`, that the org
-`PR gatekeeper` ruleset requires everywhere.
+The pure evaluate() function combines four GitHub inputs. Callers add
+required workflow and current-head review checks before evaluation.
 
-The decision lives in `evaluate()`, which is pure: it takes the three API
-payloads and returns the check-run fields to post. All I/O is in `main()`, so
-the tests need no network.
+* Keep the latest check per (app ID, name) so retries replace stale failures.
+* Ignore an empty commit status response even if GitHub calls it pending.
+* Wait for active suites with runs. External apps can queue empty suites forever.
+* Count queued workflows even before their first job appears. Exclude this
+  gate, advisory workflows and review notifications.
 
-Four payloads are read, and each is load-bearing:
+Omit the conclusion until completion. GitHub rejects in_progress as a conclusion.
 
-  * `/commits/{sha}/check-runs?filter=latest` — the checks themselves. Also
-    de-duplicated here by `(app.id, name)`: without that, "Re-run failed jobs"
-    leaves the stale `failure` sitting beside the new `success` and the gate is
-    pinned red forever.
-  * `/commits/{sha}/status` — commit statuses (Vercel, Codecov and friends, if
-    they ever appear). GitHub reports `state: "pending"` on an EMPTY response,
-    so `total_count == 0` means "nothing", never "pending".
-  * `/commits/{sha}/check-suites` — quiescence only, and only for suites with
-    `latest_check_runs_count > 0`. Some app suites (`vercel`, `claude`) sit at
-    `queued` with zero runs permanently; requiring every suite to be completed
-    would block every PR in the org forever.
-  * `/actions/runs?head_sha={sha}` — workflows can be queued before any jobs
-    exist. Their latest runs must finish too; zero-job external app suites
-    remain ignored. The gate, advisory workflows and review notifications
-    are excluded.
-
-`conclusion` is None unless `status == "completed"`. `in_progress` is a check
-run *status*; supplying any conclusion forces `status: completed`, so
-`conclusion: "in_progress"` is a 422 on every still-running PR.
-
-Usage:
-    pr-gatekeeper.py --repo owner/name --sha <head sha> [--dry-run]
-
-Reads the token from $GITHUB_TOKEN.
+Run pr-gatekeeper.py --repo owner/name --sha <head sha> [--dry-run]
+with GITHUB_TOKEN set.
 """
 
 from __future__ import annotations
@@ -118,7 +96,9 @@ def evaluate(
 ) -> tuple[str, str | None, str, str]:
     """Return (status, conclusion, title, summary) for the gate check run.
 
-    Pure. `conclusion` is None whenever `status != "completed"`.
+    This function reads checks without changing them. Callers must apply
+    persona_progress first so a failed dispatch counts as a failed check.
+    `conclusion` is None whenever `status != "completed"`.
     """
     failing: list[str] = []
     pending: list[str] = []
@@ -282,10 +262,9 @@ def collect(repo: str, sha: str, token: str, *, inventory: dict | None = None) -
     except urllib.error.HTTPError as exc:
         if exc.code not in (404, 422):
             raise
-        missing_ref_error = exc
-    ref = _open_pr_ref(repo, sha, token)
-    if ref is None:
-        raise missing_ref_error
+        ref = _open_pr_ref(repo, sha, token)
+        if ref is None:
+            raise
     return _collect_for_ref(repo, ref, token, workflow_sha=sha, inventory=inventory)
 
 
@@ -381,7 +360,12 @@ def _parse_stamp(stamp: str) -> datetime | None:
 def persona_progress(checks: list[dict], prior_runs: list[dict],
                      signal_state: str = "", signal_pr: int = 0,
                      signal_sha: str = "") -> list[str]:
-    """Describe exact-head dispatch state carried by previous gate summaries."""
+    """Update pending review checks in place and return progress messages.
+
+    Add the dispatch marker and turn a failed dispatch into a completed
+    failure before evaluate() runs. Preserve the original verdict marker
+    so a later review can replace the dispatch failure.
+    """
     prior = {}
     for run in prior_runs:
         if run.get("name") != GATE_CHECK_NAME or (run.get("app") or {}).get("id") != GATE_APP_ID:
@@ -421,7 +405,7 @@ def persona_progress(checks: list[dict], prior_runs: list[dict],
         age = max(0, (now - since).total_seconds() / 60)
         if state == "failed":
             check["status"], check["conclusion"] = "completed", "failure"
-            message = f"PR #{check['number']}: review dispatch or job failed; recovery will retry"
+            message = f"PR #{check['number']}: review dispatch or job failed. Check recovery status on the PR"
         elif state == "running":
             message = f"PR #{check['number']}: review running"
             if age >= REVIEW_ALERT_MINUTES:
@@ -590,7 +574,7 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
     result = 0
     awaiting_ci = False
     try:
-        if error:
+        if error is not None:
             raise ValueError(error)
         try:
             entries = parse_required_workflows(required_workflows)
@@ -655,10 +639,20 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
             if progress:
                 summary += "\n\n" + "\n".join(progress)
                 summary += "\n" + "\n".join(c["dispatch_marker"] for c in persona_checks if c.get("dispatch_marker"))
-                if status == "in_progress" and len(progress) == 1:
-                    title = progress[0]
+                if status == "in_progress":
+                    title = ("Grumpy Engineer · " + progress[0] if len(progress) == 1
+                             else f"Waiting for Grumpy Engineer on {len(progress)} PRs")
                 if any("alert:" in item for item in progress):
                     print("::warning::" + "; ".join(item for item in progress if "alert:" in item))
+            if conclusion == "failure":
+                # A failed dispatch and an actual request for changes need different actions.
+                # Keep the aggregate count and the full CI diagnosis in the report.
+                for check in persona_checks:
+                    if check["conclusion"] == "failure":
+                        reason = ("Grumpy review unavailable" if check.get("dispatch_marker")
+                                  else "Grumpy requested changes")
+                        title = f"{reason} on PR #{check['number']} · {title}"
+                        break
     except (urllib.error.URLError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         # Recover independently of the failed PR-list/review-run request.
         # Every published verdict records its destinations for this purpose.
@@ -671,7 +665,7 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
             print("::error::could not recover all previous gate destinations; retry required", file=sys.stderr)
         # The job lives on main, so put read/shape failures on the PR too.
         status, conclusion = "completed", "failure"
-        title = "Could not read check state"
+        title = "Gate preparation failed" if error is not None else "Could not read check state"
         summary = f"Gate evaluation failed: {type(exc).__name__}. See the gatekeeper job log and retry."
         path = getattr(exc, "request_path", "unknown endpoint")
         print(f"::error::{title} at {path}: {exc}", file=sys.stderr)

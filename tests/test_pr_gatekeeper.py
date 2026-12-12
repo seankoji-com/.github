@@ -367,6 +367,18 @@ class TestRecovery(unittest.TestCase):
                 self.assertEqual(body["head_sha"], "abc")
                 self.assertEqual(body["conclusion"], "failure")
 
+    def test_preparation_failure_blocks_even_when_the_exception_has_no_message(self):
+        for error in ("", "private upstream detail"):
+            with self.subTest(error=error), patch.object(pr_gatekeeper, "collect") as collect, \
+                 patch.object(pr_gatekeeper, "previous_publication_refs", return_value=set()), \
+                 patch.object(pr_gatekeeper, "_post") as post:
+                self.assertEqual(pr_gatekeeper.report("demo/repo", "abc", "fake", error=error), 2)
+                collect.assert_not_called()
+                body = post.call_args.args[2]
+                self.assertEqual(body["conclusion"], "failure")
+                self.assertEqual(body["output"]["title"], "Gate preparation failed")
+                self.assertNotIn("private upstream detail", str(body))
+
     def test_malformed_check_payload_is_not_green(self):
         for payload in ([], {}, {"check_runs": ["invalid"]}):
             with patch.object(pr_gatekeeper, "_get", return_value=payload):
@@ -407,8 +419,9 @@ class TestRecovery(unittest.TestCase):
                 return []
             raise missing
         with patch.object(pr_gatekeeper, "_get", side_effect=response):
-            with self.assertRaises(urllib.error.HTTPError):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
                 pr_gatekeeper.collect("demo/repo", "abc", "fake")
+        self.assertIs(raised.exception, missing)
 
     def test_scheduled_reconcile_recovers_late_external_check(self):
         with patch.dict(pr_gatekeeper.os.environ, {"GITHUB_TOKEN": "fake"}), patch.object(pr_gatekeeper, "_get", return_value=[{"head": {"sha": "abc"}}]), patch.object(pr_gatekeeper, "collect", side_effect=[([run("external", status="in_progress", conclusion=None)], EMPTY_STATUSES, []), ([run("external")], EMPTY_STATUSES, [])]), patch.object(pr_gatekeeper, "_post") as post:
@@ -1171,6 +1184,22 @@ class TestPersonaReview(unittest.TestCase):
 
 
 
+    def test_title_explains_why_grumpy_blocks(self):
+        sha = "a" * 40
+        pr = {"number": 42, "head": {"sha": sha}}
+        for reviews, signal, reason in (
+                ([], "failed", "Grumpy review unavailable"),
+                ([self.review("CHANGES_REQUESTED", sha=sha)], "failed", "Grumpy requested changes")):
+            with self.subTest(reason=reason), \
+                 patch.dict(pr_gatekeeper.os.environ, {"PERSONA_REVIEW_REQUIRED": "true"}), \
+                 patch.object(pr_gatekeeper, "collect", return_value=([], EMPTY_STATUSES, [])), \
+                 patch.object(pr_gatekeeper, "_get", side_effect=[[pr], reviews]), \
+                 patch.object(pr_gatekeeper, "_post") as post:
+                pr_gatekeeper.report("org/repo", sha, "token", persona_state=signal, persona_pr=42)
+                body = post.call_args.args[2]
+                self.assertEqual(body["conclusion"], "failure")
+                self.assertIn(reason + " on PR #42", body["output"]["title"])
+
     def test_dispatch_wait_running_and_recovered_verdict(self):
         sha = "a" * 40
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1193,6 +1222,8 @@ class TestPersonaReview(unittest.TestCase):
                 body = post.call_args.args[2]
                 self.assertEqual(body["status"], expected_status)
                 self.assertIn(expected_title, body["output"]["title"])
+                if expected_status == "in_progress":
+                    self.assertIn("Grumpy Engineer", body["output"]["title"])
                 prior = [dict(body, id=100, app={"id": pr_gatekeeper.GATE_APP_ID})]
 
     def test_overdue_and_failed_dispatch_are_visible(self):
@@ -1224,6 +1255,7 @@ class TestPersonaReview(unittest.TestCase):
         progress = pr_gatekeeper.persona_progress([failed_check], [], "failed", 42, "a" * 40)
         self.assertIn("review dispatch or job failed", progress[0])
         self.assertEqual((failed_check["status"], failed_check["conclusion"]), ("completed", "failure"))
+        self.assertEqual(evaluate([failed_check], EMPTY_STATUSES, [])[:2], ("completed", "failure"))
         self.assertEqual(failed_check["marker"], pr_gatekeeper.persona_marker(42, ("in_progress", None)))
 
     def test_running_signal_survives_gate_refresh_only_for_its_head(self):
@@ -1383,6 +1415,8 @@ class TestReviewEventResolution(unittest.TestCase):
              patch.object(pr_gatekeeper, "_post") as post:
             self.assertEqual(pr_gatekeeper.report("org/repo", head, "token"), 2)
             incomplete = post.call_args.args[2]
+        self.assertEqual((incomplete["status"], incomplete["conclusion"]), ("completed", "failure"))
+        self.assertEqual(incomplete["output"]["title"], "Could not read check state")
         self.assertNotIn("<!-- gatekeeper-refs-complete -->", incomplete["output"]["summary"])
         incomplete.update(id=2, app={"id": pr_gatekeeper.GATE_APP_ID})
         page_one = [incomplete] + [{"id": n, "name": "other"} for n in range(99)]
