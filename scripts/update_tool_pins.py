@@ -30,8 +30,9 @@ from typing import Callable
 SCANNERS = ".github/workflows/reusable-static-analysis.yml"
 TESTS = ".github/workflows/public-test.yml"
 
-# Oldest interpreter that runs these tools: the self-hosted pools ship 3.10.
+# Semgrep and the shared pip pin must support the oldest runner Python.
 MIN_PYTHON = (3, 10)
+ZIZMOR_MIN_PYTHON = (3, 11)
 
 ALLOWED_HOSTS = {"pypi.org", "api.github.com", "github.com"}
 # github.com release downloads redirect to these; every hop is checked.
@@ -138,40 +139,41 @@ def otel_version_key(version: str) -> tuple[tuple[int, ...], tuple[int, int]]:
     return version_key(release), (0, int(beta)) if separator else (1, 0)
 
 
-def python_ok(requires_python: str | None) -> bool:
-    """False when any clause of a Requires-Python spec excludes MIN_PYTHON.
+def python_ok(requires_python: str | None, minimum: tuple[int, int] = MIN_PYTHON) -> bool:
+    """False when any clause of a Requires-Python spec excludes minimum.
 
     Compares major.minor only, so a patch-level bound never rejects a release.
-    Unrecognised clauses are ignored; the Python 3.10 verify job is the backstop.
+    Unrecognised clauses are ignored; the scanner verify job is the backstop.
     """
     for clause in (requires_python or "").split(","):
         match = re.fullmatch(r"\s*(>=|<=|==|!=|>|<)\s*(\d+)\.(\d+)(?:\.(?:\d+|\*))?\s*", clause)
         if not match:
             continue
         op, bound = match.group(1), (int(match.group(2)), int(match.group(3)))
-        holds = {">=": MIN_PYTHON >= bound, ">": MIN_PYTHON > bound, "<=": MIN_PYTHON <= bound,
-                 "<": MIN_PYTHON < bound, "==": MIN_PYTHON == bound,
+        holds = {">=": minimum >= bound, ">": minimum > bound, "<=": minimum <= bound,
+                 "<": minimum < bound, "==": minimum == bound,
                  # `!=3.10.1` excludes one patch release only; `!=3.10.*` excludes them all.
-                 "!=": MIN_PYTHON != bound or not clause.strip().endswith(".*")}[op]
+                 "!=": minimum != bound or not clause.strip().endswith(".*")}[op]
         if not holds:
             return False
     return True
 
 
-def newest_stable(releases: dict) -> str:
-    """Highest final release with a non-yanked file that runs on MIN_PYTHON."""
+def newest_stable(releases: dict, minimum: tuple[int, int] = MIN_PYTHON) -> str:
+    """Highest final release with a non-yanked file that runs on minimum."""
     usable = [
         version for version, files in releases.items()
         if STABLE.fullmatch(version)
-        and any(not f.get("yanked") and python_ok(f.get("requires_python")) for f in files)
+        and any(not f.get("yanked") and python_ok(f.get("requires_python"), minimum) for f in files)
     ]
     if not usable:
-        raise ValueError("no stable release supports Python %d.%d" % MIN_PYTHON)
+        raise ValueError("no stable release supports Python %d.%d" % minimum)
     return max(usable, key=version_key)
 
 
 def pypi_latest(package: str, get: Fetch) -> str:
-    return newest_stable(json.loads(get(f"https://pypi.org/pypi/{package}/json"))["releases"])
+    releases = json.loads(get(f"https://pypi.org/pypi/{package}/json"))["releases"]
+    return newest_stable(releases, ZIZMOR_MIN_PYTHON if package == "zizmor" else MIN_PYTHON)
 
 
 def semgrep_otel(version: str, get: Fetch) -> str:

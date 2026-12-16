@@ -135,6 +135,13 @@ class PinTextTests(unittest.TestCase):
 
 
 class VersionSelectionTests(unittest.TestCase):
+    def test_zizmor_runtime(self):
+        def get(_url):
+            return b'{"releases":{"1.0.0":[{"requires_python":">=3.10"}],"1.1.0":[{"requires_python":">=3.11"}],"1.2.0":[{"requires_python":">=3.12"}]}}'
+
+        self.assertEqual(utp.pypi_latest("zizmor", get), "1.1.0")
+        self.assertEqual(utp.pypi_latest("semgrep", get), "1.0.0")
+
     def test_python_ok(self):
         for spec, expected in ((None, True), (">=3.9", True), (">=3.10", True), (">=3.10.0", True),
                                (">=3.11", False), (">3.10", False), (">=3.9,<4", True),
@@ -357,6 +364,17 @@ class UpdaterWorkflowTests(unittest.TestCase):
     @staticmethod
     def names(job):
         return [s["name"] for s in job["steps"]]
+
+    def test_zizmor_runtime_matches_both_workflows(self):
+        import yaml
+
+        job = yaml.safe_load((ROOT / utp.SCANNERS).read_text())["jobs"]["zizmor"]
+        expected = ".".join(map(str, utp.ZIZMOR_MIN_PYTHON))
+        for workflow_job in (job, self.resolve):
+            setup = next(s for s in workflow_job["steps"] if s.get("id") == "zizmor-python")
+            self.assertEqual(setup["with"]["python-version"], expected)
+        prepare = next(s for s in job["steps"] if s.get("id") == "python")
+        self.assertIn(f"sys.version_info >= {utp.ZIZMOR_MIN_PYTHON}", prepare["run"])
 
     def test_runs_weekly_and_on_demand_only_from_the_default_branch(self):
         triggers = self.doc[True]  # PyYAML reads the bare key `on` as True

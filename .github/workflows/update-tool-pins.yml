@@ -4,7 +4,7 @@ name: Update tool pins
 # zizmor in reusable-static-analysis.yml, actionlint in public-test.yml.
 # Two jobs, so freshly released scanner code never runs beside a write token:
 #   resolve  read-only. Finds newer versions, installs and exercises the new
-#            scanners under Python 3.10, and uploads a small JSON report.
+#            Semgrep under Python 3.10 and zizmor under 3.11, and uploads a small JSON report.
 #   publish  write access, runs no scanner. Re-validates the report, applies
 #            only pin lines, then opens or updates one PR. Never merges.
 # See docs/tool-pins.md.
@@ -42,8 +42,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Oldest interpreter the self-hosted pools ship; the script only accepts
-      # releases that support it, and the verify step below runs on it.
+      - name: Set up Python for zizmor
+        id: zizmor-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      # Keep Semgrep on the oldest self-hosted interpreter.
       - name: Set up Python 3.10
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -70,6 +75,8 @@ jobs:
       # version out of the fleet. It also checks the JSON shapes the reusable
       # workflow's "Record scan outcome" steps parse.
       - name: Verify the new scanner pins install and emit parseable output
+        env:
+          ZIZMOR_PYTHON: ${{ steps.zizmor-python.outputs.python-path }}
         if: steps.refresh.outputs.changed == 'true'
         run: |
           set -euo pipefail
@@ -88,7 +95,7 @@ jobs:
             "opentelemetry-instrumentation-threading==${PIN_SEMGREP_OTEL}"
           "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip check
           "$RUNNER_TEMP/semgrep-venv/bin/semgrep" --version
-          python -m venv "$RUNNER_TEMP/zizmor-venv"
+          "$ZIZMOR_PYTHON" -m venv "$RUNNER_TEMP/zizmor-venv"
           install "$RUNNER_TEMP/zizmor-venv" "pip==${PIN_PIP}"
           install "$RUNNER_TEMP/zizmor-venv" "zizmor==${PIN_ZIZMOR}"
           "$RUNNER_TEMP/zizmor-venv/bin/python" -m pip check
@@ -182,7 +189,7 @@ jobs:
             echo "| --- | --- | --- | --- |"
             jq -r '.changes[] | "| \(.tool) | `\(.name)` | `\(.old)` | `\(.new)` |"' "$report"
             echo
-            echo "- The new scanner versions were installed under Python 3.10, passed \`pip check\`, and produced the JSON the reusable workflow parses, before this PR was opened."
+            echo "- The new scanner versions were installed under their respective Python versions (3.10 and 3.11), passed \`pip check\`, and produced the JSON the reusable workflow parses, before this PR was opened."
             echo "- \`PIN_ACTIONLINT_SHA256\` is copied from the upstream release's \`checksums.txt\` over HTTPS. It pins what was published; it does not authenticate the release."
             echo "- Nothing here merges itself. Review the diff, then merge when checks are green."
           } > "$RUNNER_TEMP/body.md"

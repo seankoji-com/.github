@@ -8,7 +8,8 @@ name: Reusable Static Analysis
 # `continue-on-error: true`, so a tool or runner failure never turns the check
 # run red. A failed checkout skips everything after it, so an empty or partial
 # workspace is never scanned. Each job's final `if: always()` step records
-# SCANNED vs. CHECKOUT-FAILED or INSTALL-FAILED/NO-OUTPUT in the step summary,
+# SCANNED, CHECKOUT-FAILED, PYTHON-SETUP-FAILED (zizmor only), or
+# INSTALL-FAILED/NO-OUTPUT in the step summary,
 # so an infrastructure failure can never look identical to a clean scan with no
 # findings.
 #
@@ -42,7 +43,7 @@ env:
   PIN_SEMGREP: "1.189.0"
   # The ~= release semgrep itself requires for its OpenTelemetry instrumentation.
   PIN_SEMGREP_OTEL: "0.66b2"
-  PIN_ZIZMOR: "1.30.1"
+  PIN_ZIZMOR: "1.33.1"
 
 jobs:
   semgrep:
@@ -201,15 +202,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Python for zizmor
+        id: zizmor-python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
       - name: Prepare isolated Python environment
         id: python
-        if: steps.checkout.outcome == 'success'
+        if: steps.checkout.outcome == 'success' && steps.zizmor-python.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         run: |
           set -euo pipefail
-          python3 -c 'import sys; assert sys.version_info >= (3, 10), "Scanners require Python >=3.10"'
+          python3 -c 'import sys; assert sys.version_info >= (3, 11), "zizmor requires Python >=3.11"'
           python3 -c 'import sys; print("version=" + ".".join(map(str, sys.version_info[:2])))' >> "$GITHUB_OUTPUT"
           python3 -m venv --clear "$RUNNER_TEMP/zizmor-venv" || { echo "::warning::Scanner requires working Python venv/ensurepip support on this runner"; exit 1; }
           result_dir="$(mktemp -d "$RUNNER_TEMP/zizmor-results.XXXXXX")"
@@ -287,6 +297,7 @@ jobs:
         timeout-minutes: 1
         if: always()
         env:
+          SETUP_OUTCOME: ${{ steps.zizmor-python.outcome }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
@@ -300,6 +311,8 @@ jobs:
             echo "### zizmor"
             if [ "$CHECKOUT_OUTCOME" != success ]; then
               echo "- CHECKOUT-FAILED: checkout=$CHECKOUT_OUTCOME; scan did not run; inspect logs"
+            elif [ "$SETUP_OUTCOME" != success ]; then
+              echo "- PYTHON-SETUP-FAILED: setup=$SETUP_OUTCOME; scan did not run; inspect logs"
             elif [ -n "$count" ]; then
               echo "- SCANNED: $count finding(s); scan outcome: $SCAN_OUTCOME"
             else
