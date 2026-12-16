@@ -134,7 +134,13 @@ class ScannerInstallerTests(unittest.TestCase):
                 self.assertLess(checkout["timeout-minutes"], job["timeout-minutes"])
                 # Nothing may run against an empty or partial checkout.
                 python = next(s for s in steps if s.get("id") == "python")
-                self.assertEqual(python["if"], "steps.checkout.outcome == 'success'")
+                condition = "steps.checkout.outcome == 'success'"
+                if tool == "zizmor":
+                    setup = next(s for s in steps if s.get("id") == "zizmor-python")
+                    self.assertEqual(setup["if"], condition)
+                    self.assertTrue(setup["continue-on-error"])
+                    condition += " && steps.zizmor-python.outcome == 'success'"
+                self.assertEqual(python["if"], condition)
                 # The summary must say the scan did not run, never look clean.
                 record = next(s for s in steps if s.get("name") == "Record scan outcome")
                 self.assertEqual(record["if"], "always()")
@@ -212,6 +218,18 @@ class ScannerInstallerTests(unittest.TestCase):
                             self.assertFalse(path.exists())
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required to execute scanner summaries")
+    def test_zizmor_setup_failure_is_visible(self):
+        step = next(s for s in self.jobs["zizmor"]["steps"] if s["name"] == "Record scan outcome")
+        self.assertEqual(step["env"]["SETUP_OUTCOME"], "${{ steps.zizmor-python.outcome }}")
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary"
+            subprocess.run(["bash", "-eu", "-c", step["run"]], check=True, timeout=5,
+                           env={**os.environ, "CHECKOUT_OUTCOME": "success", "SETUP_OUTCOME": "failure",
+                                "INSTALL_OUTCOME": "skipped", "SCAN_OUTCOME": "skipped",
+                                "RESULT_FILE": "", "GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertIn("PYTHON-SETUP-FAILED", summary.read_text())
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required to execute scanner summaries")
     def test_summary_rejects_stale_workspace_and_malformed_output(self):
         import json
         for tool, job in self.jobs.items():
@@ -255,7 +273,7 @@ class ScannerInstallerTests(unittest.TestCase):
                                 fresh.write_text(json.dumps({"results": output} if tool == "semgrep" else output))
                         summary = root / "summary"
                         result = subprocess.run(["bash", "-c", summary_step["run"]], cwd=root,
-                            env={**os.environ, "CHECKOUT_OUTCOME": checkout,
+                            env={**os.environ, "CHECKOUT_OUTCOME": checkout, "SETUP_OUTCOME": "success",
                                  "INSTALL_OUTCOME": install, "SCAN_OUTCOME": scan,
                                  "RESULT_FILE": str(fresh), "GITHUB_STEP_SUMMARY": str(summary)},
                             capture_output=True, text=True, timeout=5)

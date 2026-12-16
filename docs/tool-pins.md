@@ -30,8 +30,8 @@ as two jobs, so freshly released scanner code never runs beside a write token:
 
 1. `scripts/update_tool_pins.py` reads the latest stable release from PyPI or
    GitHub and rewrites the pins in its checkout. It skips pre-releases, yanked
-   files and releases that need a Python newer than 3.10 (the oldest
-   self-hosted interpreter). It never lowers a pin.
+   files and releases incompatible with the target Python version. Semgrep
+   and pip must support Python 3.10. The zizmor job sets up Python 3.11. It never lowers a pin.
 2. `PIN_SEMGREP_OTEL` is taken from the `~=` requirement of the new Semgrep
    release. If Semgrep stops pinning one OpenTelemetry release, the Semgrep bump
    is skipped and the run fails with the reason. A lower or differently spelled
@@ -39,7 +39,7 @@ as two jobs, so freshly released scanner code never runs beside a write token:
 3. `PIN_ACTIONLINT_SHA256` is the `linux_amd64` digest from the release's
    `checksums.txt`, fetched over HTTPS. It pins what was published; it does not
    authenticate the release.
-4. The new scanners are installed under Python 3.10, pass `pip check`, and must
+4. Both scanners install on their target interpreters, pass `pip check`, and must
    emit the JSON shapes `reusable-static-analysis.yml` parses (a local one-rule
    Semgrep scan and a zizmor scan). The reusable workflow treats scanner
    failures as advisory, so this is the only gate.
