@@ -267,7 +267,11 @@ def _permitted_id():
     return os.environ.get("GATEKEEPER_PERMITTED_PULL_REQUEST_ID", "")
 
 
-class PullRequestNotPermitted(ValueError):
+class PullRequestValidationError(ValueError):
+    """A safe diagnostic for report(), with the original failure as its cause."""
+
+
+class PullRequestNotPermitted(PullRequestValidationError):
     """report includes the exception type in the published failure summary."""
 
 
@@ -279,10 +283,22 @@ def _guard_opt_in(fn):
             return fn(*args, **kwargs)
         try:
             return fn(*args, **kwargs)
-        except PullRequestNotPermitted:
-            raise PullRequestNotPermitted("This pull request is outside the permitted scope") from None
-        except Exception:
-            raise ValueError(f"permitted pull request validation failed in {fn.__name__}") from None
+        except PullRequestValidationError:
+            raise  # Keep the original cause across nested guards.
+        except Exception as exc:
+            # report() must catch even unexpected errors to replace prior passes.
+            # It logs the outer message, so never include exception text or URLs.
+            if isinstance(exc, urllib.error.HTTPError):
+                category = "HTTP error"
+            elif isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError)):
+                category = "network error"
+            elif isinstance(exc, OSError):
+                category = "I/O error"
+            elif isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
+                category = "invalid data"
+            else:
+                category = "unexpected error"
+            raise PullRequestValidationError(f"{category} in {fn.__name__}") from exc
     return guarded
 
 
@@ -543,7 +559,7 @@ def _snapshot(get, batch_fn, repo, token, permitted, prs, inventory):
     root = f"/repos/{repo}"
     report_pr, = prs
     if _positive(report_pr["id"]) and str(report_pr["id"]) != permitted:
-        raise PullRequestNotPermitted()
+        raise PullRequestNotPermitted("This pull request is outside the permitted scope")
     metadata = get(root, token)
     repo_id, default = metadata["id"], _ref(metadata["default_branch"])
     if not _positive(repo_id):

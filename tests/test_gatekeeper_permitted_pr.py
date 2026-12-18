@@ -264,6 +264,41 @@ class PermittedPullRequestTests(unittest.TestCase):
                 with patch.object(gate, "previous_publication_refs", return_value={HEAD, MERGE, OTHER}):
                     self.invoke(refs=(HEAD, MERGE, OTHER))
 
+    def validation_failure(self):
+        self.reads = []
+        entries = gate.parse_required_workflows(self.api.manifest())
+        with patch.object(gate, "_get", side_effect=self.get), self.assertRaises(ValueError) as caught:
+            gate.required_workflow_checks("org/repo", entries, [PR], {HEAD: [], MERGE: []}, "", {})
+        return caught.exception
+
+    def test_nested_read_failures_keep_the_cause_private(self):
+        with urllib.error.HTTPError(EVENTS, 403, "sensitive-fixture", {}, None) as forbidden:
+            for error, category in (
+                (forbidden, "HTTP error"),
+                (urllib.error.URLError("sensitive-fixture"), "network error"),
+                (OSError("sensitive-fixture"), "I/O error"),
+                (ValueError("sensitive-fixture"), "invalid data"),
+                (RuntimeError("sensitive-fixture"), "unexpected error"),
+            ):
+                with self.subTest(category=category):
+                    self.routes[EVENTS] = error
+                    failure = self.validation_failure()
+                    self.assertIs(failure.__cause__, error)
+                    self.assertIsNotNone(error.__traceback__)
+                    self.assertNotIn("sensitive-fixture", str(failure))
+                    self.invoke()
+                    self.assertIn(category, self.log)
+                    self.assertNotIn("Traceback", self.log)
+
+    def test_null_merge_is_a_validation_failure_on_both_destinations(self):
+        self.routes[DETAIL] = dict(PR, merge_commit_sha=None)
+        cause = self.validation_failure().__cause__
+        self.assertIs(type(cause), ValueError)
+        self.assertEqual(str(cause), "invalid commit")
+        self.invoke()
+        self.assertIn("invalid data", self.log)
+        self.assertNotIn("Traceback", self.log)
+
     def test_required_pr_run_must_have_linked_number_and_head(self):
         for links in ([], None, [{"number": 8, "head": {"sha": HEAD}}],
                       [{"number": 7, "head": {"sha": OTHER}}], [{"number": 7.0, "head": {"sha": HEAD}}]):
