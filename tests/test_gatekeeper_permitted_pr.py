@@ -186,8 +186,9 @@ class PermittedPullRequestTests(unittest.TestCase):
     def test_opt_in_never_substitutes_a_branch_for_unreadable_sha_evidence(self):
         for code in (404, 422):
             route = f"/commits/{HEAD}/check-runs?filter=latest&per_page=100&page=1"
-            self.overrides = {(route, 1): urllib.error.HTTPError(route, code, "sensitive-fixture", {}, None)}
-            self.invoke()
+            with urllib.error.HTTPError(route, code, "sensitive-fixture", {}, None) as error:
+                self.overrides = {(route, 1): error}
+                self.invoke()
             self.assertEqual(self.reads.count(OPEN), 1)
             self.assertFalse(any("/commits/feature/" in path for path in self.reads))
 
