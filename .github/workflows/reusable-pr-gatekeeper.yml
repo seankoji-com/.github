@@ -47,6 +47,10 @@ on:
         description: 'Optional JSON array of {path, event, ref: head|merge}. ref binds Actions REST head_sha, not checkout SHA; PR merge checkouts commonly report head. Empty preserves legacy gating.'
         type: string
         default: '[]'
+      permitted_pull_request_id:
+        description: 'Restrict passing verdicts to one pull request database ID. Requires a pull_request head workflow in required_workflows.'
+        type: string
+        default: ''
       persona_state:
         description: 'Private controller signal for the Grumpy review job.'
         type: string
@@ -123,6 +127,7 @@ jobs:
           REQUIRE_CI: ${{ inputs.reconcile_open }}
           SWEEP: ${{ inputs.sweep }}
           GATEKEEPER_REQUIRED_WORKFLOWS: ${{ inputs.required_workflows }}
+          GATEKEEPER_PERMITTED_PULL_REQUEST_ID: ${{ inputs.permitted_pull_request_id }}
         run: |
           # review_run_id is caller-supplied public API and --review-run is
           # type=int: any non-integer would kill the step on argparse's usage
