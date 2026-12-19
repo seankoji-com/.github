@@ -244,7 +244,28 @@ RUN = 50397124918
 HEAD = "c7548c5b5f3b702070ae938160a6315d8dbe26fe"
 BASE = "da77c7b5325da6e7987f4183589c0ce8a7e2fd96"
 MERGE = "49257cfd21442a62f8be4e0e18bfeafca2c8a4d5"
-RECEIPT = f"gatekeeper:{REPO_ID}:{RUN}:2:{MERGE}"
+PREPARE_ATTEMPT = 3
+PUBLISH_ATTEMPT = PREPARE_ATTEMPT + 1
+RECEIPT = f"gatekeeper:{REPO_ID}:{RUN}:{PREPARE_ATTEMPT}:{MERGE}"
+EXPECTED_HISTORY = {
+    39901854997: "mentioned",
+    39901855077: "subscribed",
+    39928522177: "added_to_project_v2",
+    39928524035: "project_v2_item_status_changed",
+}
+
+
+def verify_history(events):
+    """Only this reviewed #20 history is eligible, including its two Projects events."""
+    require(type(events) is list and len(events) == len(EXPECTED_HISTORY))
+    observed = {}
+    for event in events:
+        ident = event["id"]
+        require(type(ident) is int and ident not in observed)
+        observed[ident] = event["event"]
+    require(observed == EXPECTED_HISTORY)
+
+
 DRILL = dict(id=50397124376, workflow_id=361760542, run_attempt=1,
              check_suite_id=136199190569, job=155489890759, head=HEAD, repo=REPO_ID)
 CALLER = ".github/workflows/call-reusable-pr-gatekeeper.yml"
@@ -316,7 +337,7 @@ class Repository:
 
     def context(self, env):
         attempt = int(env["GITHUB_RUN_ATTEMPT"])
-        require(2 <= attempt <= 8 and env["INPUT_HEAD"] == HEAD)
+        require(PREPARE_ATTEMPT <= attempt <= 8 and env["INPUT_HEAD"] == HEAD)
         run = self.read_attempt(attempt)
         require(run["id"] == RUN and run["run_attempt"] == attempt and run["status"] == "in_progress")
         require(run["repository"]["id"] == run["head_repository"]["id"] == REPO_ID)
@@ -337,8 +358,12 @@ class Repository:
         approved = self.manifest
         require(approved["head"] == HEAD and approved["head_check"] == 155489977414)
         require(approved["merge"] == MERGE)
-        require(approved["publish_attempt"] == 3)
-        if attempt <= 3:
+        require(approved["publish_attempt"] == PUBLISH_ATTEMPT)
+        if attempt <= PUBLISH_ATTEMPT:
+            previous = self.read_attempt(2)
+            require(previous["id"] == RUN and previous["run_attempt"] == 2)
+            require(previous["status"] == "completed" and previous["conclusion"] == "failure")
+            require(previous["head_sha"] == HEAD and previous["repository"]["id"] == REPO_ID)
             require(type(approved["deadline"]) is int and approved["deadline"] <= int(time.time()) + 3600)
         return dict(attempt=attempt, binding=binding)
 
@@ -365,8 +390,21 @@ class Repository:
         require(pr["base"]["ref"] == "main" and pr["base"]["sha"] == BASE)
         require(pr["head"]["sha"] == HEAD and pr["merge_commit_sha"] == merge)
         require(pr["mergeable"] is True and pr["merged"] is False)
-        self.gate.workflows._snapshot(self.gate._get, self.gate._batch, REPO, self.token,
-                                      str(PR_ID), [pr], inventories)
+        # Retain the shared identity checks, with stricter single-PR and exact history bounds.
+        def identity(item):
+            return self.gate.workflows._pr_identity(item, str(PR_ID), REPO_ID, "main", set(inventories))
+
+        expected = identity(pr)
+        require(identity(opened[0]) == expected)
+        require(pr["author_association"] in ("MEMBER", "OWNER"))
+        verify_history(self.get("issues/20/events?per_page=100&page=1"))
+        branch = self.get("branches/main")
+        require(branch["name"] == "main" and branch["commit"]["sha"] == BASE)
+        latest = self.get("pulls?state=open&per_page=100")
+        require(len(latest) == 1 and identity(latest[0]) == expected)
+        detail = self.get("pulls/20")
+        require(identity(detail) == expected and detail["author_association"] == pr["author_association"])
+        require(detail["mergeable"] is True and detail["merged"] is False)
         repo = self.get("")
         require(repo["id"] == REPO_ID and repo["full_name"] == REPO and repo["private"] is False)
         require(repo["default_branch"] == "main")
@@ -382,7 +420,7 @@ class Repository:
 def release(api, approved, env):
     context = api.context(env)
     clock = lambda: int(time.time())
-    if context["attempt"] == 2:
+    if context["attempt"] == PREPARE_ATTEMPT:
         require("merge_check" not in approved)
         receipt = prepare(api, approved, context, clock)
         require(type(receipt) is int and 0 < receipt < 2**64)
