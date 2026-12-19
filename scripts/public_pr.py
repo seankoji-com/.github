@@ -33,11 +33,15 @@ class Source(Protocol):
     def receive_authenticated(self) -> bytes: ...
 
     def claim(self, delivery_id: str, body_sha256: str) -> bool:
-        """Durably reserve both keys atomically. Either prior key rejects the pair."""
+        """Durably reserve both keys atomically. Either prior key rejects the pair.
+
+        The authenticated producer hashes the original signed webhook bytes.
+        Delivery headers and receipt timestamps must never enter that digest.
+        """
         ...
 
     def current(self, delivery_id: str) -> bool:
-        """Confirm this claim still owns the latest event for the PR."""
+        """Check latest PR claim ownership independently of event freshness."""
         ...
 
 
@@ -146,10 +150,13 @@ def own_commits(pull, commits):
     )
 
 
-def revoke(repo, number, node, current_pull):
-    # A disable can itself change updated_at. Confirm on the same PR node.
-    pull = current_pull()
-    require(pull["node_id"] == node)
+def revoke(repo, source, event, node):
+    # Once bound to a verified Dependabot PR, a slow seed or a changed head
+    # must prevent enabling without leaving an older auto-merge armed.
+    number = event["number"]
+    pull = repo.pull(number)
+    require(pull["node_id"] == node and pull["number"] == number)
+    require(source.current(event["delivery_id"]) is True)
     if pull["auto_merge"] is not None:
         repo.disable(node)
         pull = repo.pull(number)
@@ -199,9 +206,8 @@ def reconcile(source, repo, clock):
         enabled = True
         return "enabled"
     finally:
-        # No failed classifier, API error or early return can skip revocation.
         if not enabled:
-            revoke(repo, number, node, current_pull)
+            revoke(repo, source, event, node)
 
 
 def consume(source: Source, repo: Repository, clock=time.time) -> str:

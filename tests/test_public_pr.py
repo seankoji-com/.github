@@ -250,6 +250,64 @@ class ConsumerTests(unittest.TestCase):
             self.assertRaises(consumer.Rejected, self.consume)
             self.assertNotIn(("enable", "pr-node", HEAD), self.repo.calls)
 
+    def test_slow_seed_or_changed_metadata_cannot_keep_stale_auto_merge(self):
+        for change in ("expired", "updated", "edited"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.live["draft"] = self.event["draft"] = False
+                self.event["sender"] = HUMAN
+
+                def seed(head):
+                    if change == "expired":
+                        self.now += 301
+                    elif change == "updated":
+                        self.live["updated_at"] = "2027-01-15T08:00:22Z"
+                    else:
+                        self.live["body"] = "Edited while waiting"
+
+                self.repo.seed = seed
+                self.assertEqual(self.consume(), "disabled")
+                self.assertEqual(self.repo.calls[-2:], [("disable", "pr-node"), "pull"])
+                self.assertIsNone(self.live["auto_merge"])
+
+    def test_expiry_or_head_change_during_classification_rejects_and_revokes(self):
+        for change in ("expired", "moved"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.eligible()
+                self.live["auto_merge"] = {"merge_method": "squash"}
+
+                def classify(pull):
+                    if change == "expired":
+                        self.now += 301
+                    else:
+                        self.live["head"]["sha"] = "d" * 40
+                    return self.repo.update
+
+                self.repo.update_type = classify
+                self.assertRaises(consumer.Rejected, self.consume)
+                self.assertNotIn(("enable", "pr-node", HEAD), self.repo.calls)
+                self.assertEqual(self.repo.calls[-2:], [("disable", "pr-node"), "pull"])
+                self.assertIsNone(self.live["auto_merge"])
+
+    def test_revocation_needs_the_same_pr_and_current_claim(self):
+        for change in ("number", "node", "superseded"):
+            with self.subTest(change=change):
+                self.setUp()
+
+                def seed(head):
+                    if change == "number":
+                        self.live["number"] = 43
+                    elif change == "node":
+                        self.live["node_id"] = "another-node"
+                    else:
+                        self.source.seen.clear()
+
+                self.repo.seed = seed
+                self.assertRaises(consumer.Rejected, self.consume)
+                self.assertIsNotNone(self.live["auto_merge"])
+                self.assertNotIn(("disable", "pr-node"), self.repo.calls)
+
     def test_failure_to_confirm_disable_is_an_error(self):
         with patch.object(self.repo, "disable"):
             self.assertRaises(consumer.Rejected, self.consume)
