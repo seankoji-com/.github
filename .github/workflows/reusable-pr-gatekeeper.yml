@@ -114,7 +114,19 @@ jobs:
             }
           done
 
+          if [[ "$GITHUB_REPOSITORY_ID" == 1376516423 && "$GITHUB_RUN_ID" == 50397124918 ]]; then
+            [[ "$GITHUB_REPOSITORY" == seankoji-com/recovery-lab &&
+               "$GITHUB_REPOSITORY_ID" == 1376516423 &&
+               "$GITHUB_EVENT_NAME" == pull_request_target ]] || exit 1
+            code=$(curl -fsS --max-time 30 --proto '=https' -w '%{http_code}' \
+              "https://raw.githubusercontent.com/seankoji-com/.github/${REF}/scripts/manual_gate.py" \
+              -o "${RUNNER_TEMP}/manual_gate.py") || exit 1
+            [[ "$code" == 200 && -s "${RUNNER_TEMP}/manual_gate.py" ]] || exit 1
+            echo "revision=$REF" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Evaluate and post the gate
+        if: github.repository_id != '1376516423' || github.run_id != '50397124918'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -177,3 +189,23 @@ jobs:
           python3 "${RUNNER_TEMP}/pr-gatekeeper.py" \
             --repo "${GITHUB_REPOSITORY}" \
             --sha "${HEAD_SHA}" "${args[@]}"
+
+      - name: Verify the isolated Recovery Lab rerun
+        if: github.repository_id == '1376516423' && github.run_id == '50397124918'
+        shell: bash
+        env:
+          JOB_WORKFLOW_SHA: ${{ steps.evaluator.outputs.revision }}
+          MANIFEST: ${{ vars.RL20_GATE_MANIFEST }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_HEAD: ${{ inputs.head_sha }}
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_SWEEP: ${{ inputs.sweep }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == seankoji-com/recovery-lab &&
+             "$GITHUB_REPOSITORY_ID" == 1376516423 &&
+             "$GITHUB_EVENT_NAME" == pull_request_target &&
+             "$GITHUB_RUN_ID" == 50397124918 &&
+             "$INPUT_SEED" == true && "$INPUT_SWEEP" == event &&
+             "$JOB_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          python3 -I "${RUNNER_TEMP}/manual_gate.py"

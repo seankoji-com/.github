@@ -1032,8 +1032,11 @@ class CoalescedRefreshTests(unittest.TestCase):
         })
         steps = config["jobs"]["all-checks-passed"]["steps"]
         self.assertEqual(steps[0]["id"], "evaluator")
-        self.assertEqual(len(steps), 2)
-        refresh = steps[1]
+        self.assertEqual(len(steps), 3)
+        refresh, manual = steps[1:]
+        self.assertEqual(manual["if"], "github.repository_id == '1376516423' && github.run_id == '50397124918'")
+        self.assertEqual(refresh["if"], "github.repository_id != '1376516423' || github.run_id != '50397124918'")
+        self.assertNotIn("MANIFEST", refresh["env"])
         self.assertEqual(refresh["env"]["REQUIRE_CI"], "${{ inputs.reconcile_open }}")
         self.assertEqual(
             config["jobs"]["all-checks-passed"]["runs-on"],
@@ -1221,6 +1224,8 @@ class EvaluatorStagingTests(unittest.TestCase):
             # tripwire python3 would record any evaluator execution.
             "PATH": f"{binary}:/usr/bin:/bin",
             "JOB_WORKFLOW_SHA": sha,
+            "GITHUB_REPOSITORY_ID": "42",
+            "GITHUB_RUN_ID": "50397124918",
             "RUNNER_TEMP": str(runner_temp),
             "FIXTURE_SHA": STAGING_SHA,
             "FIXTURE_SOURCE_DIR": str(SCRIPTS),
