@@ -39,6 +39,7 @@ Available reusable workflows include:
 - `reusable-issue-triage.yml`
 - `reusable-link-check.yml`
 - `reusable-review-event.yml`
+- `reusable-persona-recovery-canary.yml`
 - `reusable-persona-recovery-request.yml`
 - `released.yml`
 

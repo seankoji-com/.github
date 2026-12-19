@@ -1,0 +1,48 @@
+name: Verify isolated runner routing
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  request:
+    # The private caller and registrar authorize the operator. The registrar
+    # checks exact case, reviewed revisions and the one-use permit before JIT.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository_owner == 'seankoji-com' &&
+      github.repository_id == '1261125387' &&
+      toJSON(github.event.repository.id) == '1261125387' &&
+      toJSON(github.event.repository.private) == 'true' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref_type == 'branch' &&
+      github.ref == 'refs/heads/main' &&
+      toJSON(github.ref_protected) == 'true' &&
+      github.workflow_ref == format('{0}/.github/workflows/call-persona-recovery-canary.yml@refs/heads/main', github.repository) &&
+      github.workflow_sha != '' && github.workflow_sha == github.sha &&
+      github.run_attempt == '1' && github.run_id != '' &&
+      github.actor_id != '' && github.actor_id == toJSON(github.event.sender.id) &&
+      github.actor != '' && github.actor == github.triggering_actor &&
+      toJSON(github.event.pull_request) == 'null'
+    runs-on:
+      group: persona-recovery-canary
+      labels: persona-canary-1261125387-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 2
+    steps:
+      - name: Verify the caller and runner context
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1261125387 && "$GITHUB_REPOSITORY" == seankoji-com/?* ]]
+          [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/call-persona-recovery-canary.yml@refs/heads/main" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_WORKFLOW_SHA" =~ ^0+$ ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ && -n "$GITHUB_ACTOR" ]]
+          [[ "$GITHUB_ACTOR" == "$GITHUB_TRIGGERING_ACTOR" ]]
+          [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]
+          printf '%s\n' 'Isolated runner probe completed'
