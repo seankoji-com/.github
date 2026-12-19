@@ -100,6 +100,25 @@ class RecoveryRequestTests(unittest.TestCase):
                          "(steps.validate.outputs.proceed != 'true' || steps.token.outcome != 'success' || "
                          "steps.dispatch.outcome != 'success')))))")
 
+    def test_mint_and_dispatch_require_success_and_explicit_permission(self):
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["request"]["steps"]
+        for step in steps[2:4]:
+            # Both guards are conjunctions of string comparisons. Missing
+            # outputs evaluate to an empty string in the steps context.
+            for outcome, proceed, allowed in (
+                ("failure", "", False), ("failure", "false", False), ("failure", "true", False),
+                ("success", "", False), ("success", "false", False), ("success", "true", True),
+            ):
+                with self.subTest(step=step["id"], outcome=outcome, proceed=proceed):
+                    values = {"steps.validate.outcome": outcome, "steps.validate.outputs.proceed": proceed,
+                              "steps.token.outcome": "success", "steps.token.outputs.token": "test"}
+                    checks = []
+                    for comparison in step["if"].split(" && "):
+                        key, operator, literal = comparison.split()
+                        self.assertIn(operator, ("==", "!="))
+                        checks.append((values[key] == literal.strip("'")) == (operator == "=="))
+                    self.assertEqual(all(checks), allowed)
+
 
 REPO = "seankoji-com/example"
 SHA = "a" * 40
@@ -160,7 +179,6 @@ class RecoveryShellTests(unittest.TestCase):
                 (root / name).chmod(0o700)
             (root / "event").write_text(json.dumps(event))
             (root / "calls").touch()
-            (root / "output").touch()
             for i, url in enumerate(URLS):
                 default = PR if url == PULL else page(RUN) if i >= 9 else page()
                 body = (responses or {}).get(i, default)
@@ -172,7 +190,7 @@ class RecoveryShellTests(unittest.TestCase):
                 (root / f"{i}.headers").write_text(date)
 
             variables = dict(PATH=f"{root}:{os.defpath}", TARGET_REPO=REPO, TARGET_PR="42",
-                             TARGET_SHA=SHA, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "output"),
+                             TARGET_SHA=SHA, RUNNER_TEMP=tmp,
                              GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID="17",
                              GITHUB_EVENT_NAME="pull_request_target", GITHUB_EVENT_PATH=str(root / "event"),
                              GITHUB_API_URL="https://invalid.example", CALLER_TOKEN="CALLER_SECRET")
@@ -180,6 +198,9 @@ class RecoveryShellTests(unittest.TestCase):
             (root / "jq").symlink_to(shutil.which("jq"))
             variables.update(env or {})
             for phase in ("validate", "dispatch"):
+                output = root / f"{phase}.output"
+                output.touch()
+                variables["GITHUB_OUTPUT"] = str(output)
                 if phase == "dispatch":
                     variables.update(WORK=outputs["work"], APP_TOKEN="APP_SECRET", APP_SLUG="example-app")
                     variables.update(env or {})
@@ -187,11 +208,10 @@ class RecoveryShellTests(unittest.TestCase):
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
                 logs = result.stdout + result.stderr
                 self.assertNotRegex(logs, "PRIVATE_RESPONSE|CALLER_SECRET|APP_SECRET")
-                outputs = dict(s.split("=", 1) for s in (root / "output").read_text().splitlines())
+                outputs = dict(s.split("=", 1) for s in output.read_text().splitlines())
                 if result.returncode:
                     self.assertIn("::error::", logs)
-                    if phase == "validate":
-                        self.assertNotIn("proceed", outputs)
+                    self.assertEqual(output.read_text(), "proceed=false\n")
                     outcome = "blocked"
                     break
                 if phase == "dispatch" or outputs.get("proceed") != "true":

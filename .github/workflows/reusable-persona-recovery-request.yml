@@ -91,6 +91,7 @@ jobs:
           cat > "$work/check.sh" <<'BASH'
           fail() {
             echo "::error::$1" >&2
+            echo 'proceed=false' >> "$GITHUB_OUTPUT"
             exit 1
           }
 
@@ -159,6 +160,8 @@ jobs:
 
       - name: Mint private controller dispatch token
         id: token
+        # An interrupted validation can leave no output. Require both the
+        # original step outcome and an explicit positive result.
         if: steps.validate.outcome == 'success' && steps.validate.outputs.proceed == 'true'
         continue-on-error: true
         timeout-minutes: 2
