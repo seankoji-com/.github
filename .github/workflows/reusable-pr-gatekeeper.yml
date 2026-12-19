@@ -122,6 +122,14 @@ jobs:
               "https://raw.githubusercontent.com/seankoji-com/.github/${REF}/scripts/manual_gate.py" \
               -o "${RUNNER_TEMP}/manual_gate.py") || exit 1
             [[ "$code" == 200 && -s "${RUNNER_TEMP}/manual_gate.py" ]] || exit 1
+            (
+              cd "$RUNNER_TEMP" || exit 1
+              sha256sum --check --strict - <<'CHECKSUMS'
+          8031cbdebf8db6996ca08166d4ea66fc36802d5eb36944464e6478311e2c2c45  manual_gate.py
+          799321ee07ade7c51bc04a87deffaee6d9ebf90df0361872b7d9bb6878389c1b  pr-gatekeeper.py
+          c8a7b381c97ca8c02e700bdc5a3920360a68f0f4af21ce339dcfa5128ac9f005  gatekeeper_workflows.py
+          CHECKSUMS
+            ) || exit 1
             echo "revision=$REF" >> "$GITHUB_OUTPUT"
           fi
 

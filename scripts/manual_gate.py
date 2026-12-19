@@ -67,16 +67,25 @@ def check_row(row, ref, ident, conclusion):
         require(row.get("external_id") == RECEIPT)
 
 
+PAGE_SIZE = 100
+MAX_CHECKS = 10_000
+
+
 def inventory(api, ref):
     # Never infer a winner from ID ordering. Require a single matching context.
     rows, seen, total = [], set(), None
-    for page in range(1, 101):
+    for page in range(1, MAX_CHECKS // PAGE_SIZE + 1):
         data = api.all_checks(ref, page)  # filter=all, per_page=100
+        count = data["total_count"]
+        require(type(count) is int and count >= 0)
+        if count > MAX_CHECKS:
+            raise Hold("Check inventory exceeds the verification limit")
         if total is None:
-            total = data["total_count"]
-        require(type(data["total_count"]) is int and 0 <= total <= 10000 and data["total_count"] == total)
+            total = count
+        if count != total:
+            raise Hold("Check inventory changed during pagination")
         batch = data["check_runs"]
-        require(type(batch) is list and len(batch) == min(100, total-len(seen)))
+        require(type(batch) is list and len(batch) == min(PAGE_SIZE, total-len(seen)))
         for row in batch:
             require(type(row["id"]) is int and row["id"] > 0 and row["id"] not in seen)
             seen.add(row["id"])
@@ -247,6 +256,10 @@ def distinct(pairs):
     return result
 
 
+class RetryRead(Exception):
+    pass
+
+
 class Repository:
     def __init__(self, token, gate, manifest):
         self.token = token
@@ -263,6 +276,11 @@ class Repository:
                          {"Authorization": "Bearer " + self.token, "User-Agent": "gatekeeper",
                           "Content-Type": "application/json", "Accept": "application/vnd.github+json"})
             with conn.getresponse() as response:
+                if method == "GET" and response.status in (429, 500, 502, 503, 504):
+                    delay = response.getheader("Retry-After", "1")
+                    # Hold for dates, malformed values or waits beyond our budget.
+                    require(re.fullmatch(r"[0-9]{1,2}", delay) and int(delay) <= 10)
+                    raise RetryRead(max(1, int(delay)))
                 require(response.status == (201 if method == "POST" else 200))
                 return response.status, json.loads(response.read(), object_pairs_hook=distinct)
         finally:
@@ -275,7 +293,7 @@ class Repository:
         return self.get(f"check-runs/{ident}")
 
     def all_checks(self, ref, page):
-        return self.get(f"commits/{ref}/check-runs?filter=all&per_page=100&page={page}")
+        return self.get(f"commits/{ref}/check-runs?filter=all&per_page={PAGE_SIZE}&page={page}")
 
     def create_pending(self, ref):
         require(ref == MERGE)
@@ -286,15 +304,25 @@ class Repository:
         require(result in ("success", "failure"))
         return self.request("PATCH", f"check-runs/{ident}", dict(status="completed", conclusion=result))
 
+    def read_attempt(self, attempt):
+        path = f"actions/runs/{RUN}/attempts/{attempt}"
+        try:
+            return self.get(path)
+        except RetryRead as exc:
+            time.sleep(exc.args[0])
+        except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+            time.sleep(1)
+        return self.get(path)
+
     def context(self, env):
         attempt = int(env["GITHUB_RUN_ATTEMPT"])
         require(2 <= attempt <= 8 and env["INPUT_HEAD"] == HEAD)
-        run = self.get(f"actions/runs/{RUN}/attempts/{attempt}")
+        run = self.read_attempt(attempt)
         require(run["id"] == RUN and run["run_attempt"] == attempt and run["status"] == "in_progress")
         require(run["repository"]["id"] == run["head_repository"]["id"] == REPO_ID)
         require(run["path"] == CALLER and run["head_sha"] == HEAD)
         require(env["GITHUB_WORKFLOW_SHA"] == BASE)
-        original = self.get(f"actions/runs/{RUN}/attempts/1")
+        original = self.read_attempt(1)
         require(original["id"] == RUN and original["run_attempt"] == 1)
         require(original["event"] == "pull_request_target" and original["path"] == CALLER)
         require(original["repository"]["id"] == REPO_ID and original["head_sha"] == HEAD)

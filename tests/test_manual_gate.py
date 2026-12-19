@@ -254,6 +254,18 @@ class Tests(unittest.TestCase):
 
 
 class EvaluatorTests(unittest.TestCase):
+    def test_context_read_retry_budget(self):
+        from unittest.mock import patch
+        api = manual.Repository("", None, {})
+        for error, count in [(TimeoutError(),2),(manual.RetryRead(5),2),(Hold(),1)]:
+            with patch.object(api,"get",side_effect=error) as get, patch.object(manual.time,"sleep") as sleep:
+                with self.assertRaises(type(error)):
+                    api.read_attempt(1)
+                self.assertEqual(get.call_count,count)
+                self.assertEqual(sleep.call_count,count-1)
+                if isinstance(error,manual.RetryRead):
+                    sleep.assert_called_once_with(5)
+
     def test_entrypoint(self):
         from unittest.mock import patch
         from contextlib import redirect_stdout
