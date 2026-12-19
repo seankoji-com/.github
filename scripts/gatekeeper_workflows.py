@@ -273,7 +273,8 @@ def blocking_verdict(status, conclusion):
 
 def verify_receipt(receipt, body, app_id):
     """A missing or mismatched receipt leaves acceptance unknown. Never replay it."""
-    if (not _positive(receipt["id"]) or not _positive(receipt["app"]["id"])
+    if (not isinstance(receipt, dict) or not isinstance(receipt.get("app"), dict)
+            or not _positive(receipt.get("id")) or not _positive(receipt["app"].get("id"))
             or receipt["app"]["id"] != app_id or receipt["name"] != body["name"]
             or receipt["head_sha"] != body["head_sha"] or receipt["status"] != body["status"]
             or receipt["conclusion"] != body.get("conclusion")):

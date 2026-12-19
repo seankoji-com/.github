@@ -48,7 +48,8 @@ GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatc
 # GATE_CHECK_NAME (see reusable-pr-gatekeeper.yml). It still never gates itself.
 GATE_JOB_NAME = "evaluate-gate"
 GATE_JOB_CHECK_NAME = GATE_CHECK_NAME.split(" / ")[0] + " / " + GATE_JOB_NAME
-# Exclude advisory jobs by exact name and Actions app, never by shared suite.
+# Slow or failed advisory jobs must not block merges. Match exact names and
+# the Actions app so unrelated jobs in the same suite still gate the PR.
 ADVISORY_CHECK_NAMES = frozenset({"recover-persona / request", "review-event / signal"})
 # The coalescing control signal's job check-run name (#4469). Its cancelled
 # conclusion is superseded by design, so it never blocks.
@@ -202,9 +203,13 @@ def _get(path: str, token: str) -> object:
         raise
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
+class _CheckRunResponse(urllib.request.HTTPErrorProcessor):
+    """Return every status to the caller before urllib parses a redirect or raises."""
+
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
 
 
 @workflows.guard_opt_in
@@ -213,14 +218,10 @@ def _post(path: str, token: str, body: dict) -> object:
     if not workflows.permitted_id():
         return _request_json(req)
     # Check creation is not idempotent. A lost response may mean it succeeded.
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as resp:
-            if resp.code != 201:
-                raise ValueError("unexpected check run response")
-            return workflows.verify_receipt(json.load(resp), body, GATE_APP_ID)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        raise
+    with urllib.request.build_opener(_CheckRunResponse).open(req, timeout=30) as resp:
+        if resp.code != 201:
+            raise ValueError("unexpected check run response")
+        return workflows.verify_receipt(json.load(resp), body, GATE_APP_ID)
 
 
 def _batch(payload: object, key: str) -> list[dict]:

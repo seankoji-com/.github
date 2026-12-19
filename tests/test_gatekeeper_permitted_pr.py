@@ -424,10 +424,11 @@ class PermittedPullRequestTests(unittest.TestCase):
                 self.assertEqual(gate.publish("org/repo", {HEAD}, "", *state, "test", "", False), 2)
                 post.assert_not_called()
 
-    def transport(self, respond, *, seed=False):
+    def transport(self, respond, *, seed=False, location="/unexpected"):
         """Run main through serialization and the real redirect/error handlers without sockets."""
         self.reads = []
         requests = []
+        responses = []
         log = StringIO()
 
         def send(request):
@@ -438,11 +439,13 @@ class PermittedPullRequestTests(unittest.TestCase):
             status, data = respond(len(requests), receipt)
             headers = Message()
             if 300 <= status < 400:
-                headers["Location"] = "/unexpected"
+                headers["Location"] = location
             if status in (403, 429):
                 headers["Retry-After"] = "1"
             payload = data if isinstance(data, bytes) else json.dumps(data).encode()
             response = urllib.response.addinfourl(BytesIO(payload), headers, request.full_url, status)
+            responses.append(response)
+            self.addCleanup(response.close)
             response.msg = "sensitive-fixture"
             return response
 
@@ -455,7 +458,16 @@ class PermittedPullRequestTests(unittest.TestCase):
             code = gate.main(args + (["--seed"] if seed else []))
         self.assertNotIn("sensitive-fixture", log.getvalue())
         self.assertEqual([m for m, _ in requests], ["POST"] * len(requests))
+        for response in responses:
+            self.assertTrue(response.closed, f"unclosed HTTP {response.code} response")
         return code, [body for _, body in requests]
+
+    def test_protected_post_closes_errors_before_parsing_redirect_locations(self):
+        for status in (301, 302, 303, 307, 308, 404, 422):
+            with self.subTest(status=status):
+                code, bodies = self.transport(lambda n, receipt: (status, {}), seed=True,
+                                              location="https://[invalid")
+                self.assertEqual((code, len(bodies)), (2, 1))
 
     def test_rejected_write_and_lost_ack_never_leave_a_new_pass_or_retry(self):
         for fault in (403, 422, 429, 503, "lost ack", "timeout", "reset"):
@@ -485,7 +497,7 @@ class PermittedPullRequestTests(unittest.TestCase):
             (201, {"id": True}), (201, {"id": 0}), (201, {"app": None}), (201, {"app": {"id": 1}}),
             (201, {"app": {"id": float(gate.GATE_APP_ID)}}), (201, {"name": "other"}),
             (201, {"head_sha": MERGE}), (201, {"status": "completed"}), (201, {"conclusion": "success"}),
-            (201, b"{}"), (201, b"{"), (201, b"null"),
+            (201, b"{}"), (201, b"{"), (201, b"null"), (201, b"[]"),
         ]:
             with self.subTest(status=status, change=change):
                 code, bodies = self.transport(lambda n, r: (status, change if isinstance(change, bytes)
