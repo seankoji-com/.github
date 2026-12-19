@@ -254,6 +254,29 @@ class Tests(unittest.TestCase):
 
 
 class EvaluatorTests(unittest.TestCase):
+    def test_restored_auto_merge_blocks_fresh_preparation(self):
+        f = Fake()
+        f.context["attempt"] = 3
+        f.manifest["publish_attempt"] = 4
+        del f.manifest["merge_check"]
+        f.rows.pop(1)
+        f.current["repo_auto"] = True
+        f.manifest["evidence"] = deepcopy(f.current)
+        f.create_pending = lambda ref: self.fail("unexpected pending write")
+        with self.assertRaises(Hold):
+            prepare(f, f.manifest, f.context, lambda:10)
+        self.assertFalse(f.writes)
+
+    def test_exact_issue_history(self):
+        events = [dict(id=k, event=v) for k,v in manual.EXPECTED_HISTORY.items()]
+        manual.verify_history(events[::-1])
+        for changed in (events[:-1], events + [dict(id=9,event="mentioned")],
+                        events[:-1] + [events[0]], events[:-1] + [dict(events[-1],id=9)],
+                        events[:-1] + [dict(events[-1],event="closed")]):
+            with self.assertRaises(Hold):
+                manual.verify_history(changed)
+        self.assertIn(":3:", manual.RECEIPT)
+
     def test_context_read_retry_budget(self):
         from unittest.mock import patch
         api = manual.Repository("", None, {})
@@ -277,12 +300,13 @@ class EvaluatorTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 f = Fake()
                 f.write_attempted = False
-                f.context["attempt"] = 2 if fault in ("lost","prepared") else 4 if fault == "revoke" else 3
+                f.manifest["publish_attempt"] = 4
+                f.context["attempt"] = 3 if fault in ("lost","prepared") else 5 if fault == "revoke" else 4
                 context = f.context
                 f.context = lambda env: context
                 if fault == "early":
                     f.current["auto"] = True
-                if context["attempt"] == 2:
+                if context["attempt"] == 3:
                     del f.manifest["merge_check"]
                     row = f.rows.pop(1)
                     def create(ref):
@@ -338,7 +362,8 @@ class EvaluatorTests(unittest.TestCase):
                 conn.close.assert_called_once()
 
     def test_run_binding(self):
-        for fault in ("none", "other", "original", "status", "stale", "event", "actor", "merge"):
+        for fault in ("none", "other", "original", "status", "stale", "event", "actor", "merge",
+                      "previous", "old_manifest", "consumed", "late"):
             with self.subTest(fault=fault):
                 user = dict(id=11, type="User", login="operator")
                 repo = dict(id=manual.REPO_ID)
@@ -348,13 +373,18 @@ class EvaluatorTests(unittest.TestCase):
                 original = deepcopy(run)
                 original["run_attempt"] = 1
                 manifest = dict(head=manual.HEAD, merge=manual.MERGE, head_check=155489977414, deadline=50,
-                                publish_attempt=3, binding=dict(run=manual.RUN, repo=manual.REPO_ID,
+                                publish_attempt=4, binding=dict(run=manual.RUN, repo=manual.REPO_ID,
                                 pr=manual.PR_ID, number=20, event="pull_request_target", workflow="d"*40,
                                 caller=manual.BASE, actor=11, operator=11, actor_type="User", operator_type="User"))
                 env = dict(GITHUB_RUN_ATTEMPT="3", INPUT_HEAD=manual.HEAD, GITHUB_WORKFLOW_SHA=manual.BASE,
                            GITHUB_ACTOR_ID="11", GITHUB_TRIGGERING_ACTOR="operator", JOB_WORKFLOW_SHA="d"*40)
                 api = manual.Repository("", None, manifest)
-                api.get = lambda path: original if path.endswith("/1") else run
+                previous = dict(run,run_attempt=2,status="completed",conclusion="failure")
+                api.get = lambda path: {1:original,2:previous}.get(int(path.split("/")[-1]),run)
+                if fault == "previous": previous["conclusion"] = "success"
+                if fault == "old_manifest": manifest["publish_attempt"] = 3
+                if fault == "consumed": env["GITHUB_RUN_ATTEMPT"] = "2"
+                if fault == "late": env["GITHUB_RUN_ATTEMPT"] = "9"
                 if fault == "other": run["triggering_actor"] = dict(user,id=12)
                 if fault == "original": original["actor"]["id"] = 12
                 if fault == "status": run["status"] = "completed"
