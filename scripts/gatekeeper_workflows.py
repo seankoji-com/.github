@@ -10,6 +10,7 @@ own or imports the aggregator back.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 import html
 import json
 import os
@@ -143,6 +144,8 @@ def _collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
             raise WorkflowInventoryDrift("workflow run inventory changed during pagination; retry")
         expected_count = count
         for run in batch:
+            if permitted_id():
+                _run_ids(run)
             if not run.get("id"):
                 raise ValueError("missing workflow run identity")
             if run["id"] in seen_runs:
@@ -260,6 +263,61 @@ def _suites(get, batch_fn, repo, ref, token):
     return suites
 
 
+def permitted_id():
+    return os.environ.get("GATEKEEPER_PERMITTED_PULL_REQUEST_ID", "")
+
+
+def blocking_verdict(status, conclusion):
+    return (status, conclusion) in (("in_progress", None), ("completed", "failure"))
+
+
+def verify_receipt(receipt, body, app_id):
+    """A missing or mismatched receipt leaves acceptance unknown. Never replay it."""
+    if (not isinstance(receipt, dict) or not isinstance(receipt.get("app"), dict)
+            or not _positive(receipt.get("id")) or not _positive(receipt["app"].get("id"))
+            or receipt["app"]["id"] != app_id or receipt["name"] != body["name"]
+            or receipt["head_sha"] != body["head_sha"] or receipt["status"] != body["status"]
+            or receipt["conclusion"] != body.get("conclusion")):
+        raise ValueError("invalid check run receipt")
+    return receipt
+
+
+class PullRequestValidationError(ValueError):
+    """A safe diagnostic for report(), with the original failure as its cause."""
+
+
+class PullRequestNotPermitted(PullRequestValidationError):
+    """report includes the exception type in the published failure summary."""
+
+
+def guard_opt_in(fn):
+    """Keep opt-in errors safe to report while preserving the original cause."""
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        if not permitted_id():
+            return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        except PullRequestValidationError:
+            raise  # Keep the original cause across nested guards.
+        except Exception as exc:
+            # report() must catch even unexpected errors to replace prior passes.
+            # It logs the outer message, so never include exception text or URLs.
+            if isinstance(exc, urllib.error.HTTPError):
+                category = "HTTP error"
+            elif isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError)):
+                category = "network error"
+            elif isinstance(exc, OSError):
+                category = "I/O error"
+            elif isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
+                category = "invalid data"
+            else:
+                category = "unexpected error"
+            raise PullRequestValidationError(f"{category} in {fn.__name__}") from exc
+    return guarded
+
+
+@guard_opt_in
 def collect_for_ref(get, batch_fn, repo: str, ref: str, token: str, *,
                     workflow_sha: str | None = None,
                     inventory: dict | None = None) -> tuple[list, dict, list]:
@@ -278,7 +336,7 @@ def collect_for_ref(get, batch_fn, repo: str, ref: str, token: str, *,
                 results.append(task.result())
             except Exception as exc:
                 # Retrieve every future so simultaneous endpoint failures stay
-                # visible. Preserve the original error type for SHA fallback.
+                # visible. Default callers keep the error type for SHA fallback.
                 print(f"::warning::Gate inventory {name} failed ({type(exc).__name__})", flush=True)
                 if first_error is None:
                     first_error = exc
@@ -310,6 +368,7 @@ def pull_requests_disabled(get, repo: str, token: str) -> bool:
     return isinstance(metadata, dict) and metadata.get("has_pull_requests") is False
 
 
+@guard_opt_in
 def list_all(get, batch_fn, path: str, token: str, key: str = "") -> list[dict]:
     """Every page of a paginated list endpoint."""
     items, page = [], 1
@@ -319,6 +378,12 @@ def list_all(get, batch_fn, path: str, token: str, key: str = "") -> list[dict]:
         batch = batch_fn(batch, key) if key else batch
         if not isinstance(batch, list) or not all(isinstance(i, dict) for i in batch):
             raise ValueError("invalid paginated list response")
+        if permitted_id() and (len(batch) > 100 or page > 100):
+            raise ValueError("unbounded list response")
+        if permitted_id() and path.endswith("/pulls?state=open"):
+            # report builds its publication set before checking eligibility.
+            # Never let a malformed merge ref poison sorting or reach a POST.
+            batch = [_publication_pr(pr) for pr in batch]
         items.extend(batch)
         if len(batch) < 100:
             return items
@@ -350,6 +415,15 @@ def open_pr_ref(get, repo: str, sha: str, token: str) -> str | None:
         page += 1
 
 
+def _require_head_ci(entries, permitted):
+    if (not re.fullmatch(r"[1-9][0-9]{0,19}", permitted)
+            or not any(e["event"] == "pull_request" and e["ref"] == "head"
+                       and e["path"] not in REVIEW_SIGNAL_WORKFLOW_PATHS | COALESCING_SIGNAL_PATHS
+                       for e in entries)):
+        raise ValueError("invalid pull request restriction or missing head CI")
+
+
+@guard_opt_in
 def parse_required_workflows(value: str) -> list[dict]:
     """Caller-owned JSON, never workflow discovery or shell source.
 
@@ -376,6 +450,8 @@ def parse_required_workflows(value: str) -> list[dict]:
         if key in seen:
             raise ValueError("duplicate required_workflows entry")
         seen.add(key)
+    if permitted := permitted_id():
+        _require_head_ci(entries, permitted)
     return entries
 
 
@@ -389,6 +465,20 @@ def _required_run_matches(run: dict, entry: dict, pr: dict, sha: str, prs: list[
     if not head.get("repo", {}).get("id") or repository.get("id") != head["repo"]["id"]:
         return False
     linked = run.get("pull_requests")
+    permitted = permitted_id()
+    if permitted and not _positive(repository["id"]):
+        return False
+    if permitted and entry["event"] == "pull_request":
+        # A malformed or ambiguous run must not fall through to an older pass.
+        if not isinstance(linked, list) or len(linked) != 1:
+            raise ValueError("expected one linked pull request")
+        link = linked[0]
+        if (not _positive(link["number"]) or link["number"] != pr["number"]
+                or link["head"]["sha"] != head["sha"]
+                or link["base"]["sha"] != pr["base"]["sha"]
+                or link["base"]["ref"] != pr["base"]["ref"]):
+            raise ValueError("linked pull request changed")
+        return True
     if not isinstance(linked, list):
         return False
     if linked:
@@ -415,6 +505,8 @@ def _attempt_jobs(get, batch_fn, repo: str, run: dict, token: str) -> list[dict]
             raise ValueError("invalid or changed required workflow jobs inventory")
         expected = count
         for job in batch:
+            if permitted_id() and not all(_positive(job[k]) for k in ("id", "run_id", "run_attempt")):
+                raise ValueError("invalid required job identity")
             if (not job.get("id") or job["id"] in seen or job.get("run_id") != run["id"]
                     or job.get("run_attempt") != run["run_attempt"]
                     or job.get("head_sha") != run["head_sha"]):
@@ -428,9 +520,111 @@ def _attempt_jobs(get, batch_fn, repo: str, run: dict, token: str) -> list[dict]
         page += 1
 
 
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _run_ids(run):
+    if not all(_positive(run[k]) for k in ("id", "workflow_id", "run_attempt")):
+        raise ValueError("invalid workflow run identity")
+
+
+def _sha(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{40}", value):
+        raise ValueError("invalid commit")
+    return value
+
+
+def _publication_pr(pr):
+    _sha(pr["head"]["sha"])
+    if pr.get("merge_commit_sha") is not None:
+        try:
+            _sha(pr["merge_commit_sha"])
+        except ValueError:
+            # A missing key blocks validation. Explicit null means no merge ref.
+            return {k: v for k, v in pr.items() if k != "merge_commit_sha"}
+    return pr
+
+
+def _ref(value):
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value):
+        raise ValueError("invalid branch")
+    return value
+
+
+def _pr_identity(pr, permitted, repo_id, default, destinations):
+    head, base, author = pr["head"], pr["base"], pr["user"]
+    ids = (pr["id"], pr["number"], author["id"], head["repo"]["id"], base["repo"]["id"])
+    head_sha, merge_sha = _sha(head["sha"]), _sha(pr["merge_commit_sha"])
+    if (not all(map(_positive, ids)) or str(pr["id"]) != permitted
+            or pr["state"] != "open" or pr["draft"] is not False or pr["auto_merge"] is not None
+            or author["type"] != "User" or head["repo"]["id"] != repo_id
+            or base["repo"]["id"] != repo_id or base["ref"] != default
+            or head_sha == merge_sha or destinations != {head_sha, merge_sha}):
+        raise ValueError("ineligible pull request")
+    return ids, _ref(head["ref"]), head_sha, merge_sha, default, _sha(base["sha"])
+
+
+def _issue_events(get, batch_fn, root, number, token):
+    events = {}
+    for item in list_all(get, batch_fn, f"{root}/issues/{number}/events", token):
+        ident, event = item["id"], item["event"]
+        if (not _positive(ident) or ident in events
+                or event not in {"mentioned", "subscribed", "labeled", "assigned", "review_requested"}):
+            raise ValueError("unverified pull request history")
+        events[ident] = event
+    return events
+
+
+def _snapshot(get, batch_fn, repo, token, permitted, prs, inventory):
+    """Bind report's destinations to fresh list, detail, history and base reads."""
+    root = f"/repos/{repo}"
+    report_pr, = prs
+    if _positive(report_pr["id"]) and str(report_pr["id"]) != permitted:
+        raise PullRequestNotPermitted("This pull request is outside the permitted scope")
+    metadata = get(root, token)
+    repo_id, default = metadata["id"], _ref(metadata["default_branch"])
+    if not _positive(repo_id):
+        raise ValueError("invalid repository")
+    destinations = set(inventory)
+    expected = _pr_identity(report_pr, permitted, repo_id, default, destinations)
+    matches, numbers, ids = [], set(), set()
+    for pr in list_all(get, batch_fn, f"{root}/pulls?state=open", token):
+        if (not _positive(pr["number"]) or not _positive(pr["id"])
+                or pr["number"] in numbers or pr["id"] in ids or pr["state"] != "open"):
+            raise ValueError("invalid open pull request inventory")
+        numbers.add(pr["number"])
+        ids.add(pr["id"])
+        refs = {_sha(pr["head"]["sha"])}
+        if pr["merge_commit_sha"] is not None:
+            refs.add(_sha(pr["merge_commit_sha"]))
+        if destinations & refs:
+            matches.append(pr)
+    listed, = matches
+    number = report_pr["number"]
+    detail = get(f"{root}/pulls/{number}", token)
+    for pr in (listed, detail):
+        if _pr_identity(pr, permitted, repo_id, default, destinations) != expected:
+            raise ValueError("pull request changed")
+    association = detail["author_association"]
+    if association not in {"MEMBER", "OWNER"}:
+        raise ValueError("unverified membership")
+    events = _issue_events(get, batch_fn, root, number, token)
+    branch = get(f"{root}/branches/{urllib.parse.quote(default, safe='')}", token)
+    if branch["name"] != default or branch["commit"]["sha"] != detail["base"]["sha"]:
+        raise ValueError("stale default branch")
+    return expected, association, events
+
+
+@guard_opt_in
 def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs: list[dict], inventory: dict,
                               token: str, metadata: dict) -> list[dict]:
     """Require every declared workflow on every PR sharing the published head."""
+    permitted = permitted_id()
+    if permitted:
+        _require_head_ci(entries, permitted)
+        before = _snapshot(get, batch_fn, repo, token, permitted, prs, inventory)
+        metadata = {}  # Never borrow another report's workflow metadata.
     checks, verified = [], {}
     for entry in entries:
         path = entry["path"]
@@ -455,6 +649,10 @@ def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs:
             key = (selected["id"], selected.get("run_attempt"))
             if key not in verified:
                 current = get(f"/repos/{repo}/actions/runs/{selected['id']}", token)
+                if permitted:
+                    _run_ids(current)
+                    if not _required_run_matches(current, entry, pr, sha, prs):
+                        raise ValueError("required workflow PR association changed")
                 if (any(current.get(k) != selected.get(k) for k in
                         ("id", "workflow_id", "path", "head_sha", "event", "head_branch"))
                         or type(current.get("run_attempt")) is not int or current["run_attempt"] < 1
@@ -464,6 +662,10 @@ def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs:
                 # A rerun begun while jobs were read must not inherit success.
                 if jobs:
                     after = get(f"/repos/{repo}/actions/runs/{selected['id']}", token)
+                    if permitted:
+                        _run_ids(after)
+                        if not _required_run_matches(after, entry, pr, sha, prs):
+                            raise ValueError("required workflow PR association changed")
                     if after != current:
                         raise ValueError("required workflow run changed while reading jobs; retry")
                 verified[key] = current, jobs
@@ -488,6 +690,8 @@ def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs:
                 name += f": {conclusion or 'no conclusion'}"
                 conclusion = "failure"
             checks.append({"name": name, "status": status, "conclusion": conclusion})
+    if permitted and before != _snapshot(get, batch_fn, repo, token, permitted, prs, inventory):
+        raise ValueError("pull request changed during validation")
     return checks
 
 
