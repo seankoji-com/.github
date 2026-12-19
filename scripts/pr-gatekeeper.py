@@ -48,11 +48,7 @@ GATE_APP_ID = 15368  # GitHub Actions app; the only summary we trust for dispatc
 # GATE_CHECK_NAME (see reusable-pr-gatekeeper.yml). It still never gates itself.
 GATE_JOB_NAME = "evaluate-gate"
 GATE_JOB_CHECK_NAME = GATE_CHECK_NAME.split(" / ")[0] + " / " + GATE_JOB_NAME
-# Advisory jobs inside the gate's own workflow. Their result never gates a
-# merge; left in, a slow run holds the gate pending and a job-level failure
-# (timeout, no hosted runner) pins it red with nothing to re-run it. Matched
-# by exact name and the Actions app, not by the gate's check suite, so an
-# unrelated job can never be skipped by sharing a suite with the gate.
+# Exclude advisory jobs by exact name and Actions app, never by shared suite.
 ADVISORY_CHECK_NAMES = frozenset({"recover-persona / request", "review-event / signal"})
 # The coalescing control signal's job check-run name (#4469). Its cancelled
 # conclusion is superseded by design, so it never blocks.
@@ -189,37 +185,42 @@ def _request_json(req: urllib.request.Request) -> object:
     raise RuntimeError("request retry exhausted")
 
 
+def _api_request(path, token, body=None):
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "seankoji-pr-gatekeeper"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    data = None if body is None else json.dumps(body).encode()
+    return urllib.request.Request(f"{api_base()}{path}", data=data, headers=headers)
+
+
 def _get(path: str, token: str) -> object:
-    req = urllib.request.Request(
-        f"{api_base()}{path}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "seankoji-pr-gatekeeper",
-        },
-    )
     try:
-        return _request_json(req)
+        return _request_json(_api_request(path, token))
     except urllib.error.HTTPError as exc:
         exc.request_path = path
         raise
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+@workflows.guard_opt_in
 def _post(path: str, token: str, body: dict) -> object:
-    req = urllib.request.Request(
-        f"{api_base()}{path}",
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "seankoji-pr-gatekeeper",
-        },
-    )
-    return _request_json(req)
+    req = _api_request(path, token, body)
+    if not workflows.permitted_id():
+        return _request_json(req)
+    # Check creation is not idempotent. A lost response may mean it succeeded.
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as resp:
+            if resp.code != 201:
+                raise ValueError("unexpected check run response")
+            return workflows.verify_receipt(json.load(resp), body, GATE_APP_ID)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
 
 
 def _batch(payload: object, key: str) -> list[dict]:
@@ -252,15 +253,11 @@ def _open_pr_ref(repo: str, sha: str, token: str) -> str | None:
 
 
 def collect(repo: str, sha: str, token: str, *, inventory: dict | None = None) -> tuple[list, dict, list]:
-    """Fetch the three payloads, falling back to the matching open PR ref.
-
-    GitHub occasionally rejects a head SHA on the checks endpoints while it
-    accepts its branch name. The check run remains attached to the exact SHA.
-    """
+    """Only unrestricted callers can fall back to a branch if GitHub rejects a SHA."""
     try:
         return _collect_for_ref(repo, sha, token, inventory=inventory)
     except urllib.error.HTTPError as exc:
-        if exc.code not in (404, 422):
+        if workflows.permitted_id() or exc.code not in (404, 422):
             raise
         ref = _open_pr_ref(repo, sha, token)
         if ref is None:
@@ -431,6 +428,11 @@ class StaleReviewSignal(ValueError):
     """
 
 
+@workflows.guard_opt_in
+def _review_run(repo, run_id, token):
+    return _get(f"/repos/{repo}/actions/runs/{run_id}", token)
+
+
 def resolve_review_heads(repo: str, run_id: int, token: str, open_prs: list[dict] | None = None) -> list[str]:
     """Resolve fork review signals using trusted GitHub run and PR metadata.
 
@@ -438,7 +440,7 @@ def resolve_review_heads(repo: str, run_id: int, token: str, open_prs: list[dict
     run or PR list still raises its own error, so unreadable check state keeps
     failing closed instead of being mistaken for a stale signal.
     """
-    run = _get(f"/repos/{repo}/actions/runs/{run_id}", token)
+    run = _review_run(repo, run_id, token)
     if run.get("event") != "pull_request_review":
         raise ValueError("not a review event workflow run")
     linked = {p["number"] for p in run.get("pull_requests", [])}
@@ -487,6 +489,7 @@ def previous_publication_refs(repo: str, sha: str, token: str) -> set[str]:
     return refs
 
 
+@workflows.guard_opt_in
 def has_evaluated_gate(repo: str, sha: str, token: str) -> bool:
     """A delayed seed must refresh an evaluated gate, not erase its verdict."""
     page = 1
@@ -495,7 +498,7 @@ def has_evaluated_gate(repo: str, sha: str, token: str) -> bool:
         try:
             payload = _get(f"/repos/{repo}/commits/{ref}/check-runs?filter=all&per_page=100&page={page}", token)
         except urllib.error.HTTPError as exc:
-            if exc.code not in (404, 422) or ref != sha:
+            if workflows.permitted_id() or exc.code not in (404, 422) or ref != sha:
                 raise
             alternate = _open_pr_ref(repo, sha, token)
             if alternate is None or alternate == sha:
@@ -522,6 +525,11 @@ def has_evaluated_gate(repo: str, sha: str, token: str) -> bool:
 
 def publish(repo, refs, token, status, conclusion, title, summary, dry_run, result=0):
     """Publish the same seed or verdict to every destination, retaining failures."""
+    if workflows.permitted_id():
+        if dry_run:
+            title = "Diagnostic only (live passing publication disabled): " + title
+        elif not workflows.blocking_verdict(status, conclusion):
+            return 2
     print(f"{status} / {conclusion or '-'}: {workflows.safe_text(title)}", flush=True)
     # Indent every line so event data cannot introduce Actions log commands.
     print("\n".join("  " + line for line in summary.splitlines()), flush=True)
@@ -669,6 +677,9 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
         summary = f"Gate evaluation failed: {type(exc).__name__}. See the gatekeeper job log and retry."
         path = getattr(exc, "request_path", "unknown endpoint")
         print(f"::error::{title} at {path}: {exc}", file=sys.stderr)
+    if workflows.permitted_id() and not dry_run and not workflows.blocking_verdict(status, conclusion):
+        status, conclusion, title, result = "completed", "failure", "Passing publication disabled", 2
+        summary = "The restricted gate cannot safely publish a pass across separate check runs."
     status, conclusion, title, summary, result = workflows.finalize_report(
         status, conclusion, title, summary, refs=publish_refs, refs_complete=refs_complete,
         awaiting_ci=awaiting_ci, elapsed=time.monotonic() - started, result=result)
@@ -678,12 +689,7 @@ def report(repo: str, sha: str, token: str, dry_run: bool = False, error: str | 
 def reconcile_open(repo: str, token: str, dry_run: bool, sha: str | None = None,
                    review_run: int | None = None, persona_state: str = "", persona_pr: int = 0,
                    required_workflows: str = "", require_ci: bool = False) -> int:
-    """Handle the event and current PRs once per destination inventory.
-
-    Tracking lasts only for this invocation. A fresh PR snapshot after the
-    event catches changed heads/merge refs and shared-head review membership.
-    SHA-only tracking would incorrectly suppress those current destinations.
-    """
+    """Recheck changed destinations and shared-head membership during this sweep."""
     evaluated = set()
     result = 0
     contract_args = {"required_workflows": required_workflows, "workflow_metadata": {}} if required_workflows else {}

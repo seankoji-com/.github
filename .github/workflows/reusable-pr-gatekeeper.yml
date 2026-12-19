@@ -48,7 +48,7 @@ on:
         type: string
         default: '[]'
       permitted_pull_request_id:
-        description: 'Restrict passing verdicts to one pull request database ID. Requires a pull_request head workflow in required_workflows.'
+        description: 'Diagnostic PR database ID. Nonempty blocks passing publication and requires a pull_request head workflow in required_workflows.'
         type: string
         default: ''
       persona_state:

@@ -332,15 +332,21 @@ this public workflow reads only reviews in its calling repository. Submitted,
 edited, and dismissed reviews trigger a read-only signal, followed by a gate
 evaluation from the default branch. The private reconciler recovers missed events.
 
-### Restrict passing checks to one pull request
+### Evaluate one pull request without publishing a pass
 
-Leave `permitted_pull_request_id` empty for normal gating. To restrict a
-trusted caller, set this string to the pull request's REST `id` field.
+Leave `permitted_pull_request_id` empty for normal gating. **Do not enable
+this input for merges.** Any nonempty value limits writes to pending and
+failed checks. A passing evaluation becomes a failure with exit code 2.
+Use the script's `--dry-run` flag for a diagnostic verdict without writes.
+
+The input takes the pull request's REST `id` field as a string.
 Use 1 to 20 decimal digits with no leading zero. The pull request number
 in the URL is a different field. Set `required_workflows` to include at
 least one CI workflow with `"event": "pull_request"` and `"ref": "head"`.
-Each required pull request run must link to the PR number and current head
-SHA. Missing CI stays pending. A skipped-only attempt cannot pass.
+Each required pull request run must link to exactly one PR with the same
+number, head SHA, base SHA and base branch. Missing CI stays pending.
+A skipped-only attempt cannot pass. This generic check does not prescribe
+job or step names or exclude unrelated PRs with different destinations.
 
 The gate checks the open PR list, PR details, issue events and default
 branch tip before and after validating the required workflows. Exactly one
@@ -357,12 +363,13 @@ The evaluator requires evidence for the exact SHA and skips the branch
 fallback. A sweep also fails checks on other PRs. Look for
 `PullRequestNotPermitted` in the check summary to identify a policy denial.
 
-Before enabling this restriction, verify the caller token can read those
-endpoints. Protect every caller and ensure no other writer can post the
-required check. Keep the PR and base fixed through publication and verify
-both checks again before merging. GitHub accepts separate writes for the
-head and merge SHA. State can change after the final read, and one write
-can fail while the other succeeds.
+GitHub accepts separate writes for the head and merge SHA. One write can
+succeed while another fails, and the PR can change after the last read.
+In restricted mode the gate sends each check once per evaluation, refuses
+redirects and verifies the returned check identity and state. A missing
+receipt leaves the outcome unknown. A failed write can leave an earlier
+passing check visible. This mode cannot revoke prior passes or exclude
+other writers.
 
 ## Security boundary
 

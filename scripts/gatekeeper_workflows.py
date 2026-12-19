@@ -144,7 +144,7 @@ def _collect_workflow_checks(get, batch_fn, repo: str, sha: str, token: str,
             raise WorkflowInventoryDrift("workflow run inventory changed during pagination; retry")
         expected_count = count
         for run in batch:
-            if _permitted_id():
+            if permitted_id():
                 _run_ids(run)
             if not run.get("id"):
                 raise ValueError("missing workflow run identity")
@@ -263,8 +263,22 @@ def _suites(get, batch_fn, repo, ref, token):
     return suites
 
 
-def _permitted_id():
+def permitted_id():
     return os.environ.get("GATEKEEPER_PERMITTED_PULL_REQUEST_ID", "")
+
+
+def blocking_verdict(status, conclusion):
+    return (status, conclusion) in (("in_progress", None), ("completed", "failure"))
+
+
+def verify_receipt(receipt, body, app_id):
+    """A missing or mismatched receipt leaves acceptance unknown. Never replay it."""
+    if (not _positive(receipt["id"]) or not _positive(receipt["app"]["id"])
+            or receipt["app"]["id"] != app_id or receipt["name"] != body["name"]
+            or receipt["head_sha"] != body["head_sha"] or receipt["status"] != body["status"]
+            or receipt["conclusion"] != body.get("conclusion")):
+        raise ValueError("invalid check run receipt")
+    return receipt
 
 
 class PullRequestValidationError(ValueError):
@@ -275,11 +289,11 @@ class PullRequestNotPermitted(PullRequestValidationError):
     """report includes the exception type in the published failure summary."""
 
 
-def _guard_opt_in(fn):
-    """Fail closed on opt-in reads, never substituting a mutable branch for a SHA."""
+def guard_opt_in(fn):
+    """Keep opt-in errors safe to report while preserving the original cause."""
     @wraps(fn)
     def guarded(*args, **kwargs):
-        if not _permitted_id():
+        if not permitted_id():
             return fn(*args, **kwargs)
         try:
             return fn(*args, **kwargs)
@@ -302,7 +316,7 @@ def _guard_opt_in(fn):
     return guarded
 
 
-@_guard_opt_in
+@guard_opt_in
 def collect_for_ref(get, batch_fn, repo: str, ref: str, token: str, *,
                     workflow_sha: str | None = None,
                     inventory: dict | None = None) -> tuple[list, dict, list]:
@@ -353,7 +367,7 @@ def pull_requests_disabled(get, repo: str, token: str) -> bool:
     return isinstance(metadata, dict) and metadata.get("has_pull_requests") is False
 
 
-@_guard_opt_in
+@guard_opt_in
 def list_all(get, batch_fn, path: str, token: str, key: str = "") -> list[dict]:
     """Every page of a paginated list endpoint."""
     items, page = [], 1
@@ -363,9 +377,9 @@ def list_all(get, batch_fn, path: str, token: str, key: str = "") -> list[dict]:
         batch = batch_fn(batch, key) if key else batch
         if not isinstance(batch, list) or not all(isinstance(i, dict) for i in batch):
             raise ValueError("invalid paginated list response")
-        if _permitted_id() and (len(batch) > 100 or page > 100):
+        if permitted_id() and (len(batch) > 100 or page > 100):
             raise ValueError("unbounded list response")
-        if _permitted_id() and path.endswith("/pulls?state=open"):
+        if permitted_id() and path.endswith("/pulls?state=open"):
             # report builds its publication set before checking eligibility.
             # Never let a malformed merge ref poison sorting or reach a POST.
             batch = [_publication_pr(pr) for pr in batch]
@@ -408,7 +422,7 @@ def _require_head_ci(entries, permitted):
         raise ValueError("invalid pull request restriction or missing head CI")
 
 
-@_guard_opt_in
+@guard_opt_in
 def parse_required_workflows(value: str) -> list[dict]:
     """Caller-owned JSON, never workflow discovery or shell source.
 
@@ -435,7 +449,7 @@ def parse_required_workflows(value: str) -> list[dict]:
         if key in seen:
             raise ValueError("duplicate required_workflows entry")
         seen.add(key)
-    if permitted := _permitted_id():
+    if permitted := permitted_id():
         _require_head_ci(entries, permitted)
     return entries
 
@@ -450,15 +464,22 @@ def _required_run_matches(run: dict, entry: dict, pr: dict, sha: str, prs: list[
     if not head.get("repo", {}).get("id") or repository.get("id") != head["repo"]["id"]:
         return False
     linked = run.get("pull_requests")
-    if not isinstance(linked, list):
-        return False
-    permitted = _permitted_id()
+    permitted = permitted_id()
     if permitted and not _positive(repository["id"]):
         return False
     if permitted and entry["event"] == "pull_request":
-        return any(
-            _positive(p.get("number")) and p["number"] == pr["number"]
-            and p["head"]["sha"] == head["sha"] for p in linked)
+        # A malformed or ambiguous run must not fall through to an older pass.
+        if not isinstance(linked, list) or len(linked) != 1:
+            raise ValueError("expected one linked pull request")
+        link = linked[0]
+        if (not _positive(link["number"]) or link["number"] != pr["number"]
+                or link["head"]["sha"] != head["sha"]
+                or link["base"]["sha"] != pr["base"]["sha"]
+                or link["base"]["ref"] != pr["base"]["ref"]):
+            raise ValueError("linked pull request changed")
+        return True
+    if not isinstance(linked, list):
+        return False
     if linked:
         return any(p.get("number") == pr.get("number")
                    and (p.get("head") or {}).get("sha") == head["sha"] for p in linked)
@@ -483,7 +504,7 @@ def _attempt_jobs(get, batch_fn, repo: str, run: dict, token: str) -> list[dict]
             raise ValueError("invalid or changed required workflow jobs inventory")
         expected = count
         for job in batch:
-            if _permitted_id() and not all(_positive(job[k]) for k in ("id", "run_id", "run_attempt")):
+            if permitted_id() and not all(_positive(job[k]) for k in ("id", "run_id", "run_attempt")):
                 raise ValueError("invalid required job identity")
             if (not job.get("id") or job["id"] in seen or job.get("run_id") != run["id"]
                     or job.get("run_attempt") != run["run_attempt"]
@@ -594,11 +615,11 @@ def _snapshot(get, batch_fn, repo, token, permitted, prs, inventory):
     return expected, association, events
 
 
-@_guard_opt_in
+@guard_opt_in
 def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs: list[dict], inventory: dict,
                               token: str, metadata: dict) -> list[dict]:
     """Require every declared workflow on every PR sharing the published head."""
-    permitted = _permitted_id()
+    permitted = permitted_id()
     if permitted:
         _require_head_ci(entries, permitted)
         before = _snapshot(get, batch_fn, repo, token, permitted, prs, inventory)
@@ -629,6 +650,8 @@ def required_workflow_checks(get, batch_fn, repo: str, entries: list[dict], prs:
                 current = get(f"/repos/{repo}/actions/runs/{selected['id']}", token)
                 if permitted:
                     _run_ids(current)
+                    if not _required_run_matches(current, entry, pr, sha, prs):
+                        raise ValueError("required workflow PR association changed")
                 if (any(current.get(k) != selected.get(k) for k in
                         ("id", "workflow_id", "path", "head_sha", "event", "head_branch"))
                         or type(current.get("run_attempt")) is not int or current["run_attempt"] < 1
