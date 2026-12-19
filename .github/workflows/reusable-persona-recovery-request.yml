@@ -143,7 +143,11 @@ jobs:
                 and (.state == "open" or .state == "closed")) |
               if .state == "open" and .draft == false and .head.sha == $sha
               then "ready" else "skip" end
-            ' "$work/body" 2>/dev/null) || fail 'Cannot verify live pull request'
+            ' "$work/body" 2>/dev/null) || {
+              echo 'proceed=false' >> "$GITHUB_OUTPUT"
+              echo '::error::Cannot verify live pull request' >&2
+              exit 1
+            }
             if [[ "$state" == skip ]]; then
               echo '::notice::Pull request closed, draft or superseded. Skipping recovery.'
               echo 'proceed=false' >> "$GITHUB_OUTPUT"
