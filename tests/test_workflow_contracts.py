@@ -20,6 +20,40 @@ def workflow(name):
 class RunnerRoutingTests(unittest.TestCase):
     """Keep public callers hosted and private omissions on capable runners."""
 
+    def test_manual_gate_route_and_staged_integrity(self):
+        import shutil
+        steps = workflow("reusable-pr-gatekeeper.yml")["jobs"]["all-checks-passed"]["steps"]
+        stage, normal, manual = steps
+        self.assertEqual(normal["name"], "Evaluate and post the gate")
+        self.assertEqual(normal["if"], "github.repository_id != '1376516423' || github.run_id != '50397124918'")
+        self.assertEqual(manual["if"], "github.repository_id == '1376516423' && github.run_id == '50397124918'")
+        script = stage["run"]
+        self.assertLess(script.index("sha256sum --check --strict"), script.index("revision=$REF"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("manual_gate.py", "pr-gatekeeper.py", "gatekeeper_workflows.py"):
+                shutil.copyfile(ROOT / "scripts" / name, root / name)
+            with (root / "curl").open("w") as stub:
+                stub.write("#!/bin/sh\nprintf 200")
+            (root / "curl").chmod(0o755)
+            for repo in ("1376516423", "42"):
+                for run in ("50397124918", "1"):
+                    output = root / "out"
+                    output.write_text("")
+                    env = dict(PATH=f"{tmp}:/usr/bin:/bin", RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output),
+                               GITHUB_REPOSITORY_ID=repo, GITHUB_RUN_ID=run, GITHUB_EVENT_NAME="pull_request_target",
+                               GITHUB_REPOSITORY="seankoji-com/recovery-lab")
+                    route = script[script.index('if [[ "$GITHUB_REPOSITORY_ID"'):]
+                    subprocess.run(["bash","-euc",'REF=test\n'+route],env=env,check=True,capture_output=True)
+                    self.assertEqual(bool(output.read_text()), repo == "1376516423" and run == "50397124918")
+            env.update(GITHUB_REPOSITORY_ID="1376516423", GITHUB_RUN_ID="50397124918")
+            for name in ("manual_gate.py", "pr-gatekeeper.py", "gatekeeper_workflows.py"):
+                (root / name).write_text("modified")
+                result = subprocess.run(["bash","-euc",'REF=test\n'+route],env=env,capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.read_text())
+                shutil.copyfile(ROOT / "scripts" / name, root / name)
+
     def test_runner_json_remains_an_explicit_override_for_every_job(self):
         expected = {
             "released.yml", "reusable-agent-readiness.yml",

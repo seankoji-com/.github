@@ -92,7 +92,8 @@ class PermittedPullRequestTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]), {"workflow_call"})
         spec = workflow[True]["workflow_call"]["inputs"]["permitted_pull_request_id"]
         self.assertEqual((spec["type"], spec["default"], spec.get("required", False)), ("string", "", False))
-        stage, evaluate = workflow["jobs"]["all-checks-passed"]["steps"]
+        stage, evaluate, manual = workflow["jobs"]["all-checks-passed"]["steps"]
+        self.assertNotIn(ENV, str(manual))
         self.assertNotIn(ENV, str(stage))
         self.assertEqual(evaluate["env"][ENV], "${{ inputs.permitted_pull_request_id }}")
         self.assertNotIn(ENV, evaluate["run"])
