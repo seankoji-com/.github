@@ -37,7 +37,7 @@ jobs:
     # repositories, including private ones, with workflow access restricted to
     # seankoji-com/.github/.github/workflows/reusable-persona-recovery-request.yml@refs/heads/main.
     # Its runners take no other workloads. The job needs
-    # bash, curl, jq, gh and the runner's bundled Node (for
+    # bash, curl, jq, GNU coreutils and the runner's bundled Node (for
     # create-github-app-token). Repository variables override org variables;
     # accept only the contracted JSON string to prevent shared-pool routing.
     # While the routing variable is unset or has any other value, the enabled job falls
@@ -67,90 +67,231 @@ jobs:
           else
             echo '::notice::SEANKOJI_CI_PRIVATE_KEY is not available here; skipping persona recovery'
           fi
+      # The gate still applies to drafts. Marking a PR ready does not trigger
+      # this caller. The gate may stay pending until a fresh signal arrives
+      # from a webhook, an eligible sweep (not guaranteed), or a later event.
       - name: Validate target
         id: validate
-        if: steps.credentials.outputs.configured == 'true'
-        continue-on-error: true # advisory during rollout
+        if: steps.credentials.outcome == 'success' && steps.credentials.outputs.configured == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
         env:
+          CALLER_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ inputs.target_repository }}
           TARGET_PR: ${{ inputs.pr_number }}
           TARGET_SHA: ${{ inputs.head_sha }}
         run: |
           set -euo pipefail
-          if ! [[ "$TARGET_REPO" =~ ^seankoji-com/[A-Za-z0-9_.-]+$ ]]; then
-            echo '::error::Target repository validation failed'
+          export LC_ALL=C
+          export -n CALLER_TOKEN
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/recovery.XXXXXXXX")
+          # Only trusted inline code is shared with the second check. Never
+          # source caller files, event data, credentials or API responses.
+          cat > "$work/check.sh" <<'BASH'
+          fail() {
+            echo "::error::$1" >&2
+            echo 'proceed=false' >> "$GITHUB_OUTPUT"
             exit 1
-          fi
-          if ! [[ "$TARGET_PR" =~ ^[1-9][0-9]{0,11}$ ]]; then
-            echo '::error::Target PR number validation failed'
-            exit 1
-          fi
-          if ! [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Target head SHA validation failed'
-            exit 1
-          fi
+          }
+
+          api() {
+            local token=$1 path=$2 expected=$3 status
+            shift 3
+            [[ -n "$token" && "$token" != *[[:space:]]* ]] || fail 'Invalid API credential'
+            : > "$work/body"
+            : > "$work/headers"
+            status=$(printf 'Authorization: Bearer %s\n' "$token" |
+              curl -q --silent --connect-timeout 4 --max-time 10 --retry 0 \
+                --max-redirs 0 --max-filesize 16777216 --header @- \
+                --header 'Accept: application/vnd.github+json' \
+                --dump-header "$work/headers" --output "$work/body" --write-out '%{http_code}' \
+                "$@" "https://api.github.com/repos/$path" 2>/dev/null) ||
+              fail 'Recovery API transport failed'
+            [[ "$status" == "$expected" ]] || fail 'Unexpected recovery API status'
+          }
+
+          check_pr() {
+            local id state
+            [[ "$GITHUB_EVENT_NAME" == pull_request_target &&
+               "$TARGET_REPO" =~ ^seankoji-com/[A-Za-z0-9_.-]+$ &&
+               "$TARGET_REPO" != seankoji-com/. && "$TARGET_REPO" != seankoji-com/.. &&
+               "$TARGET_REPO" == "$GITHUB_REPOSITORY" &&
+               "$GITHUB_REPOSITORY_ID" =~ ^[1-9][0-9]*$ &&
+               "$TARGET_PR" =~ ^[1-9][0-9]{0,11}$ &&
+               "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid recovery target'
+
+            # Only the base repository identifies the caller. A fork's
+            # head.repo can differ or be null after the fork is deleted.
+            local binding='
+              def valid_id: type == "number" and . > 0 and . <= 9007199254740991 and floor == .;
+              def caller: .full_name == $repo and (.id | valid_id and tostring == $rid);
+              def bound: (.id | valid_id) and .number == $pr and (.base.repo | caller)
+                and (.head.sha | type == "string" and test("^[0-9a-f]{40}\\z"));'
+            local args=(-ser --arg repo "$TARGET_REPO" --arg rid "$GITHUB_REPOSITORY_ID"
+                        --argjson pr "$TARGET_PR" --arg sha "$TARGET_SHA")
+            id=$(jq "${args[@]}" "$binding"'
+              select(length == 1) | .[0] |
+              select((.repository | caller) and .number == $pr) | .pull_request |
+              select(bound and .head.sha == $sha) | .id
+            ' "$GITHUB_EVENT_PATH" 2>/dev/null) || fail 'Recovery event does not match caller'
+
+            api "$CALLER_TOKEN" "$TARGET_REPO/pulls/$TARGET_PR" 200
+            state=$(jq "${args[@]}" --argjson id "$id" "$binding"'
+              select(length == 1) | .[0] |
+              select(bound and .id == $id and (.draft | type == "boolean")
+                and (.state == "open" or .state == "closed")) |
+              if .state == "open" and .draft == false and .head.sha == $sha
+              then "ready" else "skip" end
+            ' "$work/body" 2>/dev/null) || {
+              echo 'proceed=false' >> "$GITHUB_OUTPUT"
+              echo '::error::Cannot verify live pull request' >&2
+              exit 1
+            }
+            if [[ "$state" == skip ]]; then
+              echo '::notice::Pull request closed, draft or superseded. Skipping recovery.'
+              echo 'proceed=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [[ "$state" == ready ]] || fail 'Unknown pull request state'
+          }
+          BASH
+          # shellcheck source=/dev/null
+          source "$work/check.sh"
+          check_pr
+          echo "work=$work" >> "$GITHUB_OUTPUT"
+          echo 'proceed=true' >> "$GITHUB_OUTPUT"
+
       - name: Mint private controller dispatch token
         id: token
-        if: steps.validate.outcome == 'success'
-        continue-on-error: true # the required gate still waits for a verdict
+        # An interrupted validation can leave no output. Require both the
+        # original step outcome and an explicit positive result.
+        if: steps.validate.outcome == 'success' && steps.validate.outputs.proceed == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.SEANKOJI_CI_APP_ID }}
           private-key: ${{ secrets.SEANKOJI_CI_PRIVATE_KEY }}
           owner: seankoji-com
           repositories: .github-private
+          permission-actions: read
+          permission-contents: write
       - name: Request review recovery for this head
         id: dispatch
-        if: steps.token.outcome == 'success'
-        continue-on-error: true # failure is visible in the gate's waiting alert
+        if: >-
+          steps.validate.outcome == 'success' && steps.validate.outputs.proceed == 'true' &&
+          steps.token.outcome == 'success' && steps.token.outputs.token != ''
+        continue-on-error: true
+        # 14 requests at 10s plus 6 sleeps at 10s = 200s. Step caps total
+        # 8 minutes, leaving 2 minutes for credentials, warnings and revocation.
+        timeout-minutes: 5
         env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          GITHUB_TOKEN: ${{ github.token }}
+          WORK: ${{ steps.validate.outputs.work }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          APP_TOKEN: ${{ steps.token.outputs.token }}
+          CALLER_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ inputs.target_repository }}
           TARGET_PR: ${{ inputs.pr_number }}
           TARGET_SHA: ${{ inputs.head_sha }}
         run: |
           set -euo pipefail
-          current_head=$(GH_TOKEN="$GITHUB_TOKEN" gh api "repos/${TARGET_REPO}/pulls/${TARGET_PR}" --jq '.head.sha // ""' 2>/dev/null || echo "$TARGET_SHA")
-          if [ -n "$current_head" ] && [ "$current_head" != "$TARGET_SHA" ]; then
-            echo "::notice::PR head has moved from ${TARGET_SHA} to ${current_head}; skipping persona recovery for superseded head"
-            exit 0
-          fi
+          export LC_ALL=C
+          export -n CALLER_TOKEN APP_TOKEN
+          umask 077
+          work=$WORK
+          # shellcheck source=/dev/null
+          source "$work/check.sh"
+          [[ "$APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail 'Missing or invalid recovery App identity'
+          controller=seankoji-com/.github-private
+          workflow="$controller/actions/workflows/persona-review-reconcile.yml/runs?event=repository_dispatch&per_page=100"
+          title="Persona recovery $TARGET_REPO#$TARGET_PR @ $TARGET_SHA"
 
-          workflow='repos/seankoji-com/.github-private/actions/workflows/persona-review-reconcile.yml/runs?event=repository_dispatch&per_page=30'
-          expected="Persona recovery ${TARGET_REPO}#${TARGET_PR} @ ${TARGET_SHA}"
+          # Active pages must be complete. For history only the newest page
+          # establishes a high-water mark. Older completed runs are irrelevant.
+          runs() {
+            local filter=$1
+            api "$APP_TOKEN" "$workflow$filter" 200
+            jq -sce --arg filter "$filter" --arg title "$title" --arg actor "${APP_SLUG}[bot]" '
+              def integer: type == "number" and . >= 0 and . <= 9007199254740991 and floor == .;
+              def valid:
+                (.id | integer and . > 0) and .event == "repository_dispatch"
+                and (.display_title | type == "string" and length > 0)
+                and (.actor.login | type == "string" and length > 0)
+                and (.created_at | type == "string" and (fromdateiso8601 | todateiso8601) == .)
+                and (.status | type == "string")
+                and (.status as $s | ["requested","waiting","pending","queued","in_progress","completed"] | index($s) != null)
+                and ($filter == "" or $filter == ("&status=" + .status));
+              select(length == 1) | .[0] |
+              select((.total_count | integer) and (.workflow_runs | type == "array")
+                and (.workflow_runs | length) == ([.total_count,100] | min)
+                and ($filter == "" or .total_count < 100)
+                and all(.workflow_runs[]; valid)
+                and (.workflow_runs | length == (unique_by(.id) | length))) |
+              [.workflow_runs[] | {id, active:(.status != "completed"),
+                target:(.display_title == $title), trusted:(.actor.login == $actor),
+                created:(.created_at | fromdateiso8601)}]
+            ' "$work/body" 2>/dev/null || fail 'Invalid or incomplete recovery run inventory'
+          }
 
-          runs_json=$(gh api "$workflow" 2>/dev/null || echo '{"workflow_runs":[]}')
-          if jq -e --arg title "$expected" \
-               'any(.workflow_runs[]; .display_title == $title and (.status == "queued" or .status == "in_progress"))' <<<"$runs_json" >/dev/null; then
-            echo "::notice::Active recovery run for this exact head is already in flight; skipping dispatch"
-            exit 0
-          fi
-
-          for attempt in 1 2; do
-            echo "::notice::Recovery delivery attempt $attempt"
-            runs_json=$(gh api "$workflow" 2>/dev/null || echo '{"workflow_runs":[]}')
-            before=$(jq '[.workflow_runs[].id] | max // 0' <<<"$runs_json")
-            jq -n --arg repo "$TARGET_REPO" --argjson pr "$TARGET_PR" \
-              --arg sha "$TARGET_SHA" \
-              '{event_type:"persona-review-reconcile-requested",
-                client_payload:{repository:$repo,pull_number:$pr,head_sha:$sha}}' \
-              | gh api -X POST repos/seankoji-com/.github-private/dispatches --input - >/dev/null
-
-            for _ in 1 2 3 4 5 6; do
-              sleep 10
-              runs_json=$(gh api "$workflow" 2>/dev/null || echo '{"workflow_runs":[]}')
-              if jq -e --arg title "$expected" --argjson before "$before" \
-                   'any(.workflow_runs[]; .id > $before and .display_title == $title and (.status == "queued" or .status == "in_progress" or .status == "completed" or .status == "pending" or .status == "waiting"))' <<<"$runs_json" >/dev/null; then
-                exit 0
-              fi
-            done
+          for status in requested waiting pending queued in_progress; do
+            runs "&status=$status" >> "$work/active"
           done
+          runs '' > "$work/history"
+          # Status can advance between queries. Include the latest unfiltered
+          # page to catch transitions and deduplicate the same run across pages.
+          before=$(jq -ser '
+            add | group_by(.id) |
+            if any(.[]; any(.[]; .active and .target)) then "active"
+            else (map(.[0].id) | max // 0) end
+          ' "$work/active" "$work/history" 2>/dev/null) || fail 'Cannot check active recovery runs'
+          if [[ "$before" == active ]]; then
+            echo '::notice::Recovery already in flight for this head'
+            exit 0
+          fi
 
-          echo '::error::Private persona recovery dispatch was accepted but no matching workflow run appeared'
-          echo "Recent workflow runs in .github-private:"
-          jq -r '.workflow_runs[:5][] | "id=\(.id) status=\(.status) conclusion=\(.conclusion) title=\(.display_title)"' <<<"$runs_json" || true
-          exit 1
+          payload=$(jq -cn --arg repo "$TARGET_REPO" --argjson pr "$TARGET_PR" --arg sha "$TARGET_SHA" '
+            {event_type:"persona-review-reconcile-requested",
+             client_payload:{repository:$repo,pull_number:$pr,head_sha:$sha}}')
+          check_pr
+          # A timeout can mean delivery succeeded. Never send a second POST.
+          api "$APP_TOKEN" "$controller/dispatches" 204 --header 'Content-Type: application/json' --data "$payload"
+
+          # Use GitHub's clock and allow five seconds of server skew.
+          server_time() {
+            local key value stamp=''
+            while read -r key value; do
+              if [[ "${key,,}" == date: ]]; then
+                [[ -z "$stamp" ]] || fail 'Ambiguous recovery server timestamp'
+                stamp=${value%$'\r'}
+              fi
+            done < "$work/headers"
+            [[ "$stamp" =~ ^[A-Z][a-z]{2},\ [0-9]{2}\ [A-Z][a-z]{2}\ [0-9]{4}\ [0-9:]{8}\ GMT$ ]] ||
+              fail 'Missing recovery server timestamp'
+            date -u -d "$stamp" +%s 2>/dev/null || fail 'Invalid recovery server timestamp'
+          }
+          sent=$(server_time)
+          for _ in 1 2 3 4 5 6; do
+            sleep 10
+            runs '' > "$work/receipt"
+            now=$(server_time)
+            received=$(jq -r --argjson before "$before" --argjson sent "$sent" --argjson now "$now" '
+              any(.[]; .target and .trusted and .id > $before
+                and .created >= ($sent - 5) and .created <= ($now + 5))
+            ' "$work/receipt" 2>/dev/null) || fail 'Cannot verify recovery receipt'
+            case "$received" in
+              true) exit 0 ;;
+              false) ;;
+              *) fail 'Unknown recovery receipt state' ;;
+            esac
+          done
+          fail 'Recovery accepted but no matching workflow run appeared'
       - name: Show delivery warning
-        if: always() && steps.credentials.outputs.configured == 'true' && (steps.validate.outcome != 'success' || steps.token.outcome != 'success' || steps.dispatch.outcome != 'success')
-        run: echo '::warning::Persona recovery signal failed; the review gate will keep waiting and the scheduled sweep can retry'
+        if: >-
+          always() && (steps.credentials.outcome != 'success' ||
+          (steps.credentials.outputs.configured == 'true' &&
+          (steps.validate.outcome != 'success' ||
+          (steps.validate.outputs.proceed != 'false' &&
+          (steps.validate.outputs.proceed != 'true' || steps.token.outcome != 'success' ||
+          steps.dispatch.outcome != 'success')))))
+        run: echo '::warning::Persona recovery signal failed. The review gate may remain pending until a fresh signal arrives.'
