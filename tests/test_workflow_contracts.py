@@ -87,7 +87,7 @@ class RunnerRoutingTests(unittest.TestCase):
                            "') || '[\"ubuntu-latest\"]') }}")
                 if path.name in {"reusable-shellspec.yml", "reusable-static-analysis.yml"}:
                     # Force hosted before explicit labels or the private default.
-                    guard = "((github.event.repository.private != true || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.repo.full_name != github.repository)) && '[\"ubuntu-latest\"]') || "
+                    guard = "((github.event.repository.private != true || ((startsWith(github.event_name, 'pull_request') || github.event.pull_request) && github.event.pull_request.head.repo.full_name != github.repository)) && '[\"ubuntu-latest\"]') || "
                     routing = routing.replace("fromJSON(", "fromJSON(" + guard)
                 for job_name, job in config["jobs"].items():
                     with self.subTest(job=job_name):
