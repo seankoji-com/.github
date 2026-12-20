@@ -79,13 +79,16 @@ class RunnerRoutingTests(unittest.TestCase):
                 labels = {
                     "reusable-docker-build-push.yml": '["self-hosted","Linux","X64","has-docker"]',
                     "reusable-link-check.yml": '["self-hosted","Linux","X64"]',
-                    "reusable-shellspec.yml": '["self-hosted","Linux","X64","mint"]',
                 }.get(path.name, '["self-hosted","Linux"]')
                 # Explicit overrides win; private-only org vars are available
                 # before scheduling for every event, without a payload lookup.
                 routing = ("${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || "
                            "(vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '" + labels +
                            "') || '[\"ubuntu-latest\"]') }}")
+                if path.name in {"reusable-shellspec.yml", "reusable-static-analysis.yml"}:
+                    # Force hosted before explicit labels or the private default.
+                    guard = "((github.event.repository.private != true || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.repo.full_name != github.repository)) && '[\"ubuntu-latest\"]') || "
+                    routing = routing.replace("fromJSON(", "fromJSON(" + guard)
                 for job_name, job in config["jobs"].items():
                     with self.subTest(job=job_name):
                         self.assertEqual(job["runs-on"], routing)

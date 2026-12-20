@@ -3,15 +3,10 @@ name: Reusable ShellSpec
 on:
   workflow_call:
     inputs:
-      # Omitted input uses capability-specific self-hosted labels when the org
-      # Actions variable PRIVATE_REPO_SELF_HOSTED is true (access: Private
-      # repositories only). Caller vars work for every event, including schedule;
-      # no event payload is needed. Public/unconfigured callers stay hosted.
-      # Explicit runner-json always wins. See README.md#runner-selection.
-      # Private callers should pin the mint pool because its runner image bakes
-      # in zsh; other Linux pools may lack zsh and the sudo needed to install it.
+      # The shared Linux image includes zsh on both architectures.
+      # Hosted guard precedes runner-json. See README.md#runner-selection.
       runner-json:
-        description: 'JSON runner labels. Omitted: ["self-hosted","Linux","X64","mint"] when PRIVATE_REPO_SELF_HOSTED=true, otherwise ubuntu-latest. Explicit labels override routing. The runner needs zsh or passwordless sudo apt-get.'
+        description: 'JSON runner labels. Omitted: ["self-hosted","Linux"] when PRIVATE_REPO_SELF_HOSTED=true, otherwise ubuntu-latest. Public, unknown and fork PR contexts force ubuntu-latest before overrides. The runner needs zsh or passwordless sudo apt-get.'
         type: string
         default: ''
 
@@ -21,7 +16,7 @@ permissions:
 jobs:
   test:
     name: ShellSpec
-    runs-on: ${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux","X64","mint"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
+    runs-on: ${{ fromJSON(((github.event.repository.private != true || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.repo.full_name != github.repository)) && '["ubuntu-latest"]') || (inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
     timeout-minutes: 10
     steps:
       - name: Checkout

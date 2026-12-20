@@ -791,7 +791,7 @@ class SourceContractTests(unittest.TestCase):
         for tool, job in document["jobs"].items():
             self.assertEqual(
                 job["runs-on"],
-                "${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || "
+                "${{ fromJSON(((github.event.repository.private != true || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.repo.full_name != github.repository)) && '[\"ubuntu-latest\"]') || (inputs.runner-json != '' && inputs.runner-json) || "
                 "(vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '[\"self-hosted\",\"Linux\"]') || "
                 "'[\"ubuntu-latest\"]') }}",
             )
