@@ -1,7 +1,7 @@
 name: Reusable Static Analysis
 
 # Runs Semgrep and zizmor against the checked-out PR content. Explicit caller
-# labels override routing. Private omissions use the private-only org variable;
+# labels apply after the hosted guard. Private omissions use the private-only org variable;
 # public repositories keep the GitHub-hosted fallback.
 #
 # Non-blocking by design: the checkout, install and scan steps in each job carry
@@ -23,10 +23,10 @@ on:
       # Omitted input uses capability-specific self-hosted labels when the org
       # Actions variable PRIVATE_REPO_SELF_HOSTED is true (access: Private
       # repositories only). Caller vars work for every event, including schedule;
-      # no event payload is needed. Public/unconfigured callers stay hosted.
-      # Explicit runner-json always wins. See README.md#runner-selection.
+      # missing visibility stays hosted. Public/unconfigured callers stay hosted.
+      # Hosted guard precedes runner-json. See README.md#runner-selection.
       runner-json:
-        description: 'JSON runner labels. Omitted: ["self-hosted","Linux"] when PRIVATE_REPO_SELF_HOSTED=true, otherwise ubuntu-latest. Explicit labels override routing.'
+        description: 'JSON runner labels. Omitted: ["self-hosted","Linux"] when PRIVATE_REPO_SELF_HOSTED=true, otherwise ubuntu-latest. Public, unknown and fork PR contexts force ubuntu-latest before overrides.'
         type: string
         default: ''
 
@@ -48,7 +48,7 @@ env:
 jobs:
   semgrep:
     name: semgrep
-    runs-on: ${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
+    runs-on: ${{ fromJSON(((github.event.repository.private != true || ((startsWith(github.event_name, 'pull_request') || github.event.pull_request) && github.event.pull_request.head.repo.full_name != github.repository)) && '["ubuntu-latest"]') || (inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -191,7 +191,7 @@ jobs:
 
   zizmor:
     name: zizmor
-    runs-on: ${{ fromJSON((inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
+    runs-on: ${{ fromJSON(((github.event.repository.private != true || ((startsWith(github.event_name, 'pull_request') || github.event.pull_request) && github.event.pull_request.head.repo.full_name != github.repository)) && '["ubuntu-latest"]') || (inputs.runner-json != '' && inputs.runner-json) || (vars.PRIVATE_REPO_SELF_HOSTED == 'true' && '["self-hosted","Linux"]') || '["ubuntu-latest"]') }} # runner-keep-hosted (fallback for public callers and while PRIVATE_REPO_SELF_HOSTED is unset/false)
     timeout-minutes: 30
     steps:
       - name: Checkout

@@ -50,8 +50,8 @@ Available reusable workflows include:
   multiple variants. Scope must be nonempty and contain only letters, digits,
   dot, underscore, slash, colon, `@` or hyphen.
 - [ShellSpec](.github/workflows/reusable-shellspec.yml) uses a pinned version on
-  a runner with zsh available; private repositories should select the `mint` pool,
-  whose runner image includes zsh. The caller's `.shellspec` selects
+  a runner with zsh available. The shared Linux image includes zsh on x64
+  and ARM64. The caller's `.shellspec` selects
   the shell, for example `--shell /bin/zsh`. The workflow needs `contents: read`.
 - [Issue triage](.github/workflows/reusable-issue-triage.yml) and
   [release markers](.github/workflows/released.yml) use `actions/github-script`.
@@ -65,7 +65,11 @@ with repository access **Private repositories** before relying on omitted
 `runner-json` inputs. Do not expose it to public repositories or create
 repository-level overrides. No organization settings are changed by this repo.
 
-Every reusable with `runner-json` selects runners in this order:
+ShellSpec and static analysis first force `ubuntu-latest` when the event
+does not confirm a private repository or a PR head comes from a different
+or unknown repository. This guard takes precedence over explicit labels.
+
+Otherwise, reusables with `runner-json` select runners in this order:
 
 1. A nonempty explicit `runner-json` value, unchanged.
 2. When `vars.PRIVATE_REPO_SELF_HOSTED == 'true'`, the workflow's labels below.
@@ -75,13 +79,13 @@ Every reusable with `runner-json` selects runners in this order:
 | --- | --- | --- |
 | `reusable-docker-build-push.yml` | `["self-hosted","Linux","X64","has-docker"]` | Docker daemon and x64 builds |
 | `reusable-link-check.yml` | `["self-hosted","Linux","X64"]` | Linux x64 Lychee binaries |
-| `reusable-shellspec.yml` | `["self-hosted","Linux","X64","mint"]` | zsh in the runner image |
+| `reusable-shellspec.yml` | `["self-hosted","Linux"]` | zsh in the runner image |
 | All other `runner-json` reusables | `["self-hosted","Linux"]` | Architecture-independent scripts or setup actions |
 
 GitHub makes [`vars` available in `jobs.<job_id>.runs-on`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability)
 and uses the [caller repository's variables for reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#configuration-variable-precedence).
 This routes push, pull_request, pull_request_target, schedule, workflow_dispatch,
-workflow_run and merge_group without reading `github.event.repository`.
+workflow_run and merge_group subject to the hosted guard above.
 The [private-only access policy](https://docs.github.com/en/actions/concepts/workflows-and-actions/variables)
 keeps public callers, including public fork PRs, on hosted runners. GitHub sends
 [fork PR events to the base repository](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request),
