@@ -469,13 +469,31 @@ class UpdaterWorkflowTests(unittest.TestCase):
 
 
 class DependabotConfigTests(unittest.TestCase):
-    def test_pip_and_actions_ecosystems_are_both_covered(self):
+    def setUp(self):
         import yaml
-        updates = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())["updates"]
-        by_ecosystem = {u["package-ecosystem"]: u for u in updates}
-        self.assertEqual(set(by_ecosystem), {"github-actions", "pip"})
-        self.assertEqual(by_ecosystem["pip"]["directory"], "/")
+        self.updates = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())["updates"]
+        self.directories = {}
+        for update in self.updates:
+            self.directories.setdefault(update["package-ecosystem"], []).append(update["directory"])
+
+    def test_expected_ecosystems_are_covered(self):
+        self.assertEqual(set(self.directories), {"github-actions", "pip", "npm"})
+        self.assertEqual(self.directories["github-actions"], ["/"])
+        self.assertEqual(self.directories["pip"], ["/"])
         self.assertTrue((ROOT / "requirements-test.txt").is_file())
+
+    def test_every_tracked_npm_package_directory_is_covered(self):
+        names = ("package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml")
+        tracked = subprocess.run(["git", "ls-files", "-z", "--", *(f":(glob)**/{name}" for name in names)],
+                                 cwd=ROOT, check=True, capture_output=True, text=True).stdout
+        packages = {(Path("/") / path).parent.as_posix() for path in tracked.split("\0") if path}
+        self.assertEqual(sorted(self.directories["npm"]), sorted(packages))
+
+    def test_npm_updates_wait_after_release(self):
+        for update in self.updates:
+            if update["package-ecosystem"] == "npm":
+                with self.subTest(update["directory"]):
+                    self.assertGreaterEqual(update.get("cooldown", {}).get("default-days", 0), 1)
 
 
 class ApplyReportTests(Sandbox):
