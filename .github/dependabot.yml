@@ -39,7 +39,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 1
+      default-days: 3
     labels:
       - "type:chore"
       - "dependencies"
@@ -54,7 +54,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 1
+      default-days: 3
     labels:
       - "type:chore"
       - "dependencies"
