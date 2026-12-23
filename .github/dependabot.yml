@@ -32,11 +32,14 @@ updates:
           - patch
 
   # Shared npm config packages. Every directory with a tracked package.json or
-  # lockfile needs an entry; tests/test_update_tool_pins.py checks this.
+  # lockfile needs an entry with a cooldown; tests/test_update_tool_pins.py
+  # checks this. Cooldown delays version updates only, not security updates.
   - package-ecosystem: "npm"
     directory: "/packages/eslint-config"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 1
     labels:
       - "type:chore"
       - "dependencies"
@@ -50,6 +53,8 @@ updates:
     directory: "/packages/prettier-config"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 1
     labels:
       - "type:chore"
       - "dependencies"

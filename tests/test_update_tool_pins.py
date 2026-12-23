@@ -471,9 +471,9 @@ class UpdaterWorkflowTests(unittest.TestCase):
 class DependabotConfigTests(unittest.TestCase):
     def setUp(self):
         import yaml
-        updates = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())["updates"]
+        self.updates = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())["updates"]
         self.directories = {}
-        for update in updates:
+        for update in self.updates:
             self.directories.setdefault(update["package-ecosystem"], []).append(update["directory"])
 
     def test_expected_ecosystems_are_covered(self):
@@ -488,6 +488,12 @@ class DependabotConfigTests(unittest.TestCase):
                                  cwd=ROOT, check=True, capture_output=True, text=True).stdout
         packages = {(Path("/") / path).parent.as_posix() for path in tracked.split("\0") if path}
         self.assertEqual(sorted(self.directories["npm"]), sorted(packages))
+
+    def test_npm_updates_wait_after_release(self):
+        for update in self.updates:
+            if update["package-ecosystem"] == "npm":
+                with self.subTest(update["directory"]):
+                    self.assertGreaterEqual(update.get("cooldown", {}).get("default-days", 0), 1)
 
 
 class ApplyReportTests(Sandbox):
