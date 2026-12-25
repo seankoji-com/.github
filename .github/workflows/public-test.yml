@@ -38,8 +38,10 @@ jobs:
           echo "${PIN_ACTIONLINT_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # The same tests as `python3 -m unittest discover -s tests -p 'test_*.py'`,
+      # spread over the runner's CPUs.
       - name: Run tests
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
+        run: python3 tests/run_parallel.py
       # The reusable workflows run scripts/*.py with the self-hosted runner's
       # own python3, and the jammy-based pools ship Python 3.10. This job runs
       # 3.12 on ubuntu-latest, so it cannot see 3.12-only syntax (PEP 701
