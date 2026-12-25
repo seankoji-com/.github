@@ -1,6 +1,7 @@
 """Offline seed fixtures: real pip, synthetic scanner wheels, no real scans."""
 
 import base64
+from functools import partialmethod
 import gzip
 import hashlib
 import importlib.util
@@ -241,8 +242,10 @@ class SeedTests(unittest.TestCase):
             seed.probe("zizmor")
         self.assertEqual(output.getvalue(), "cache_mode=fallback\n")
 
-    def test_literal_workflow_offline_fallback_and_corrupt_paths(self):
-        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    # Each case below builds its own venv, so every combination is a test of its
+    # own (added after the class) that tests/run_parallel.py can spread out.
+    def check_literal_workflow(self, tool, layout, case):
+        jobs = {tool: yaml.safe_load(WORKFLOW.read_text())["jobs"][tool]}
         for tool, job in jobs.items():
             steps = job["steps"]
             probe = next(s for s in steps if s.get("id") == "seed")
@@ -256,8 +259,7 @@ class SeedTests(unittest.TestCase):
             self.assertEqual(probe["if"], "steps.python.outcome == 'success'")
             self.assertEqual(cache["if"], "steps.seed.outcome == 'success' && steps.seed.outputs.cache_mode == 'fallback'")
             self.assertEqual(install["if"], "steps.python.outcome == 'success' && steps.seed.outcome == 'success'")
-            for layout, case in product(("venv", "uv"),
-                                        ("offline", "missing", "abi-mismatch", "pin-mismatch", "corrupt")):
+            for layout, case in ((layout, case),):
                 with self.subTest(tool=tool, layout=layout, case=case), \
                      tempfile.TemporaryDirectory(dir=self.root) as temp:
                     root = Path(temp)
@@ -681,6 +683,17 @@ builtins.exec = fixture_exec
 
 
 seed.immutable_original = seed.immutable
+
+
+def add_literal_workflow_tests():
+    """One test per scanner job in the workflow, venv layout and seed state."""
+    for tool, layout, case in product(yaml.safe_load(WORKFLOW.read_text())["jobs"], ("venv", "uv"),
+                                      ("offline", "missing", "abi-mismatch", "pin-mismatch", "corrupt")):
+        name = f"test_literal_workflow_{tool}_{layout}_{case}".replace("-", "_")
+        setattr(SeedTests, name, partialmethod(SeedTests.check_literal_workflow, tool, layout, case))
+
+
+add_literal_workflow_tests()
 
 
 class SourceContractTests(unittest.TestCase):

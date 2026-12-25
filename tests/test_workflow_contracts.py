@@ -623,7 +623,11 @@ printf '# staged fixture\\n' > "$destination"
     def test_public_suite_discovers_tests_and_cancels_only_superseded_prs(self):
         config = workflow("public-test.yml")
         runs = [step.get("run", "") for step in config["jobs"]["test"]["steps"]]
-        self.assertIn("python3 -m unittest discover -s tests -p 'test_*.py'", runs)
+        # No arguments: the runner's defaults are the whole suite.
+        self.assertIn("python3 tests/run_parallel.py", runs)
+        runner = (ROOT / "tests/run_parallel.py").read_text()
+        self.assertIn('"--start", default="tests"', runner)
+        self.assertIn('"--pattern", default="test_*.py"', runner)
         self.assertIn("github.event.pull_request.number || github.ref", config["concurrency"]["group"])
         self.assertEqual(config["concurrency"]["cancel-in-progress"],
                          "${{ github.event_name == 'pull_request' }}")
